@@ -3,15 +3,15 @@ use crate::{
     Window,
     tokens::{Grammar, VOCAB},
 };
+use native::{
+    Result,
+    json::{self, Value, object},
+    tensor::Tensor,
+};
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-};
-use yue_native::{
-    Result,
-    json::{self, Value, object},
-    tensor::Tensor,
 };
 
 #[derive(Default, Clone, Copy, Debug)]

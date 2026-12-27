@@ -53,9 +53,9 @@ and investigate changes across repeated runs. Tests do not enforce time limits.
 ```sh
 for run in 1 2 3; do
     cargo test --release --offline --locked -p sheetsage2 --lib tests::python_reference_silence -- --ignored --exact --nocapture
-    cargo test --release --offline --locked -p yue2_rs --test cover direct_cover_saves_both_stages -- --ignored --exact --nocapture
+    cargo test --release --offline --locked -p yue2 --test cover direct_cover_saves_both_stages -- --ignored --exact --nocapture
 done
 for run in 1 2 3; do
-    cargo test --release --offline --locked -p yue2_rs --test inference -- --ignored --nocapture
+    cargo test --release --offline --locked -p yue2 --test inference -- --ignored --nocapture
 done
 ```

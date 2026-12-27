@@ -205,12 +205,12 @@ mod attention_tests {
         }
     }
 }
+pub use native::tensor::*;
 use std::{
     cell::RefCell,
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
 };
-pub use yue_native::tensor::*;
 unsafe extern "C" {
     fn cblas_sgemv(
         order: i32,

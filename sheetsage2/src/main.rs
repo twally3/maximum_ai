@@ -1,6 +1,6 @@
+use native::{invalid, tensor::backend_name};
 use sheetsage2::{ModelOptions, Options, Result, SheetSage2};
 use std::{collections::BTreeMap, path::PathBuf};
-use yue_native::{invalid, tensor::backend_name};
 
 const HELP: &str = "SheetSage2 · native macOS transcription
 

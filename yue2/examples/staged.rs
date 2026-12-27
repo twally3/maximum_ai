@@ -1,5 +1,5 @@
 //! Equivalent of the reference's plan/save/restore/semantic/synthesize/decode example.
-use yue2_rs::{
+use yue2::{
     Result, audio, json,
     pipeline::{Pipeline, SymbolicPlan},
     protocol::SongRequest,

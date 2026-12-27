@@ -1,12 +1,12 @@
 //! MERT-v2-FullSong with SheetSage2 attention adapters and learned layer mixing.
 use crate::ops::{Dense, Norm, affine, attend, floats, gelu};
-use std::ffi::c_void;
-use yue_native::{
+use native::{
     Result,
     checkpoint::Weights,
     invalid,
     tensor::{Tensor, exp_to, gemm, softmax_row},
 };
+use std::ffi::c_void;
 
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {

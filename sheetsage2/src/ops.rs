@@ -1,10 +1,10 @@
 //! FP32 operators. Frame-major matrices keep channels contiguous for Accelerate.
-use std::borrow::Cow;
-use yue_native::{
+use native::{
     Result,
     checkpoint::{DType, Weight, Weights},
     tensor::{Tensor, gemm, gemm_cpu, gpu_attention, softmax_row},
 };
+use std::borrow::Cow;
 
 pub fn floats(w: &Weight) -> Cow<'_, [f32]> {
     if w.dtype == DType::F32 {

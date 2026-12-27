@@ -77,8 +77,8 @@ static void initialize(void) {
         } else { device = nil; }
     });
 }
-int yue2_metal_available(void) { initialize(); return queue != nil; }
-const char *yue2_metal_name(void) { initialize(); return device ? device.name.UTF8String : "CPU"; }
+int maximum_metal_available(void) { initialize(); return queue != nil; }
+const char *maximum_metal_name(void) { initialize(); return device ? device.name.UTF8String : "CPU"; }
 void yue2_metal_clear_weights(void) {
     initialize(); if (!queue) return;
     [lock lock]; [weights removeAllObjects]; weightBytes=0; [prefixes removeAllObjects]; prefixBytes=0; [vectors removeAllObjects];vectorBytes=0;vectorMode=NO;[arContexts removeAllObjects];arContextBytes=0; [lock unlock];
@@ -171,7 +171,7 @@ static BOOL finish(id<MTLCommandBuffer> command,MPSMatrix *result,float *c,size_
     for (size_t r=0;r<m;++r) memcpy(c+r*ldc,source+r*stride,n*sizeof(float));
     return YES;
 }
-int yue2_metal_gemm(const float *a,const float *b,float *c,
+int maximum_metal_gemm(const float *a,const float *b,float *c,
                    size_t m,size_t n,size_t k,int transpose_b,
                    size_t lda,size_t ldb,size_t ldc,float beta) {
     initialize(); if (!queue) return 0;
@@ -246,7 +246,7 @@ int yue2_metal_linear(const float *a,const uint8_t *raw,size_t mapping,
     }
 }
 
-#include "yue2_shader.inc"
+#include "maximum_shader.inc"
 
 static id<MTLComputePipelineState> bf16Vector;
 static BOOL attentionInitialized;
@@ -256,7 +256,7 @@ static BOOL attentionInitialize(void) {
         MTLCompileOptions *options=[MTLCompileOptions new];
         options.fastMathEnabled=NO; options.languageVersion=MTLLanguageVersion2_2;
         NSError *error=nil;
-        id<MTLLibrary> library=[device newLibraryWithSource:[NSString stringWithUTF8String:yue2_shader]
+        id<MTLLibrary> library=[device newLibraryWithSource:[NSString stringWithUTF8String:maximum_shader]
             options:options error:&error];
         if (library) {
             packBF16=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"pack_bf16"] error:&error];
@@ -277,7 +277,7 @@ static BOOL attentionInitialize(void) {
             appendContext=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"append_context"] error:&error];
         }
         if (!packQ||!packKV||!softmax||!unpack)
-            fprintf(stderr,"YuE2 GPU attention initialization failed: %s\n",error.localizedDescription.UTF8String);
+            fprintf(stderr,"Metal attention initialization failed: %s\n",error.localizedDescription.UTF8String);
     }
     return packQ&&packKV&&softmax&&unpack&&softmax.maxTotalThreadsPerThreadgroup>=256;
 }
@@ -340,7 +340,7 @@ static BOOL encodeAttention(id<MTLCommandBuffer> command,id<MTLBuffer> q,
         }
     return YES;
 }
-int yue2_metal_attention(const float *q,const float *k,const float *v,float *out,
+int maximum_metal_attention(const float *q,const float *k,const float *v,float *out,
                          size_t rows,size_t keys,size_t heads,size_t kv,size_t dim,
                          int64_t causal,float scale) {
     initialize(); if (!queue) return 0;

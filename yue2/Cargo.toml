@@ -1,8 +1,8 @@
 [package]
-name = "yue2_rs"
+name = "yue2"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-yue_native = { path = "../native" }
+native = { path = "../native" }
 sheetsage2 = { path = "../sheetsage2" }

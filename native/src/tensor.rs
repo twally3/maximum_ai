@@ -32,9 +32,9 @@ unsafe extern "C" {
     );
     fn vDSP_maxv(a: *const f32, stride: isize, c: *mut f32, n: usize);
     fn vDSP_sve(a: *const f32, stride: isize, c: *mut f32, n: usize);
-    fn yue2_metal_available() -> i32;
-    fn yue2_metal_name() -> *const c_char;
-    fn yue2_metal_attention(
+    fn maximum_metal_available() -> i32;
+    fn maximum_metal_name() -> *const c_char;
+    fn maximum_metal_attention(
         q: *const f32,
         k: *const f32,
         v: *const f32,
@@ -47,7 +47,7 @@ unsafe extern "C" {
         causal: i64,
         scale: f32,
     ) -> i32;
-    fn yue2_metal_gemm(
+    fn maximum_metal_gemm(
         a: *const f32,
         b: *const f32,
         c: *mut f32,
@@ -68,12 +68,12 @@ pub fn metal_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         std::env::var("YUE2_BACKEND").as_deref() != Ok("cpu")
-            && unsafe { yue2_metal_available() != 0 }
+            && unsafe { maximum_metal_available() != 0 }
     })
 }
 pub fn backend_name() -> String {
     if metal_available() {
-        let name = unsafe { CStr::from_ptr(yue2_metal_name()) }.to_string_lossy();
+        let name = unsafe { CStr::from_ptr(maximum_metal_name()) }.to_string_lossy();
         format!("Metal MPS ({name}) + Accelerate")
     } else {
         "Accelerate CPU".into()
@@ -103,7 +103,7 @@ pub fn gpu_attention(
     assert_eq!(v.data.len(), v.rows * v.cols);
     let mut out = Tensor::zeros(q.rows, q.cols);
     let ok = unsafe {
-        yue2_metal_attention(
+        maximum_metal_attention(
             q.data.as_ptr(),
             k.data.as_ptr(),
             v.data.as_ptr(),
@@ -358,7 +358,7 @@ fn gemm_impl(
         && metal_available()
     {
         let ok = unsafe {
-            yue2_metal_gemm(
+            maximum_metal_gemm(
                 a.as_ptr(),
                 b.as_ptr(),
                 c.as_mut_ptr(),

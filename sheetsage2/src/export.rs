@@ -3,11 +3,11 @@ use crate::{
     notation::{self, Score},
     spelling,
 };
-use std::{fmt::Write, fs, path::Path};
-use yue_native::{
+use native::{
     Result, invalid,
     json::{self, Value, object},
 };
+use std::{fmt::Write, fs, path::Path};
 
 #[derive(Clone, Copy)]
 pub struct TimedNote {

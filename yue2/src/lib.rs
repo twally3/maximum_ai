@@ -1,8 +1,8 @@
 //! Native macOS inference for the released YuE2 AR/NAR music model.
 pub use sheetsage2;
 pub mod audio;
-use yue_native::invalid;
-pub use yue_native::{Error, Result, checkpoint, json};
+use native::invalid;
+pub use native::{Error, Result, checkpoint, json};
 pub mod cli;
 pub mod model;
 pub mod pipeline;

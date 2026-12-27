@@ -1,6 +1,6 @@
 use crate::tokens::*;
+use native::{Result, invalid};
 use std::collections::BTreeMap;
-use yue_native::{Result, invalid};
 
 #[derive(Clone, Debug)]
 pub struct Note {

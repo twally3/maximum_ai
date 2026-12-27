@@ -1,7 +1,7 @@
 //! Native two-voice ABC checks and instrumental conversion.
 //! Ported from YuE2's Apache-2.0 ABC tools and MIT instrumental helpers.
 use std::collections::BTreeMap;
-use yue2_rs::{
+use yue2::{
     Result,
     json::{self, Value},
 };

@@ -1,5 +1,5 @@
 //! Frozen v1 prompt vocabulary and incremental event grammar.
-use yue_native::{Result, invalid};
+use native::{Result, invalid};
 
 pub const EOS: usize = 2;
 pub const SHIFT: usize = 260;
@@ -155,8 +155,8 @@ pub fn describe(id: usize) -> String {
     }
 }
 
-pub fn by_field(ids: &[usize]) -> yue_native::json::Value {
-    use yue_native::json;
+pub fn by_field(ids: &[usize]) -> native::json::Value {
+    use native::json;
     let mut fields = std::collections::BTreeMap::<&str, Vec<usize>>::new();
     for &t in ids {
         let field = match t {

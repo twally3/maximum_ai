@@ -5,11 +5,11 @@ use crate::{
     export::{Interval, TimedNote},
     spelling::{self, Chord},
 };
-use std::fmt::Write;
-use yue_native::{
+use native::{
     Result, invalid,
     json::{Value, object},
 };
+use std::fmt::Write;
 
 #[derive(Clone, Copy)]
 pub struct Beat {

@@ -9,7 +9,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-use yue2_rs::{
+use yue2::{
     Result, audio,
     json::{self, Value},
 };

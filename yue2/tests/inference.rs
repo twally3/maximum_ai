@@ -1,6 +1,6 @@
 //! Fixed-size inference run for comparing changes to model and backend code.
 use std::path::Path;
-use yue2_rs::{
+use yue2::{
     Result, json,
     pipeline::Pipeline,
     protocol::{Cot, SongRequest},

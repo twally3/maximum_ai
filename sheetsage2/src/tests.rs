@@ -246,7 +246,7 @@ fn python_reference_silence() -> Result<()> {
     let result = model.transcribe_pcm(&samples, &Options::default())?;
     eprintln!(
         "SheetSage2 on {} took {:.3?}",
-        yue_native::tensor::backend_name(),
+        native::tensor::backend_name(),
         start.elapsed()
     );
     assert_eq!(

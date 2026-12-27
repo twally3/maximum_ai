@@ -5,7 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/vae_graph.m");
     let target = env::var("TARGET").unwrap();
     if !target.contains("apple-darwin") {
-        panic!("YuE2 supports macOS only");
+        panic!("The native crate currently supports macOS only");
     }
     let arch = if target.starts_with("aarch64") {
         "arm64"
@@ -15,12 +15,12 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let shader = std::fs::read_to_string("src/attention.metal").unwrap();
     std::fs::write(
-        output.join("yue2_shader.inc"),
-        format!("static const char *yue2_shader = {shader:?};\n"),
+        output.join("maximum_shader.inc"),
+        format!("static const char *maximum_shader = {shader:?};\n"),
     )
     .unwrap();
     let object = output.join("metal.o");
-    let library = output.join("libyue2metal.a");
+    let library = output.join("libmaximum_metal.a");
     let vae_object = output.join("vae_graph.o");
     assert!(
         Command::new("/usr/bin/clang")
@@ -70,7 +70,7 @@ fn main() {
         "Metal archive creation failed"
     );
     println!("cargo:rustc-link-search=native={}", output.display());
-    println!("cargo:rustc-link-lib=static=yue2metal");
+    println!("cargo:rustc-link-lib=static=maximum_metal");
     for framework in [
         "Foundation",
         "Metal",

@@ -3,7 +3,7 @@ use crate::{
     ops::{Dense, Norm, affine, attend, floats, gelu},
     tokens::{EOS, Grammar, METER, TIME, VOCAB},
 };
-use yue_native::{
+use native::{
     Result,
     checkpoint::{Weight, Weights},
     invalid,

@@ -92,7 +92,7 @@ fn metal_gemm_matches_accelerate() {
         // Call the bridge directly so a CPU fallback cannot pass this test.
         // The buffers contain m*k, n*k and m*n contiguous elements respectively.
         let ok = unsafe {
-            yue2_metal_gemm(
+            maximum_metal_gemm(
                 a.as_ptr(),
                 b.as_ptr(),
                 actual.as_mut_ptr(),

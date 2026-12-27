@@ -11,15 +11,15 @@ mod tokens;
 
 pub use events::{Event, Note};
 pub use features::FeatureOptions;
-use std::path::{Path, PathBuf};
-pub use tokens::{DEFAULT_PROMPTS, PROMPTS};
-pub use yue_native::{Error, Result};
-use yue_native::{
+pub use native::{Error, Result};
+use native::{
     audio,
     checkpoint::{Weights, resolve_model_with_options, sha256_file},
     invalid, json,
     tensor::Tensor,
 };
+use std::path::{Path, PathBuf};
+pub use tokens::{DEFAULT_PROMPTS, PROMPTS};
 
 pub const RATE: usize = 24000;
 pub const MODEL: &str = "m-a-p/SheetSage2";

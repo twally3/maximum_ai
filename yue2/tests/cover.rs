@@ -1,6 +1,6 @@
 //! Direct audio covers, including the handoff from transcription to generation.
 use std::{fs, path::Path, process::Command};
-use yue2_rs::{Result, audio, json, pipeline::SymbolicPlan, tensor::Tensor};
+use yue2::{Result, audio, json, pipeline::SymbolicPlan, tensor::Tensor};
 
 #[test]
 fn rejects_conflicting_cover_sources_and_modes() {
@@ -27,7 +27,7 @@ fn rejects_conflicting_cover_sources_and_modes() {
             "require --cover-audio",
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_yue2_rs"))
+        let output = Command::new(env!("CARGO_BIN_EXE_yue2"))
             .args(args)
             .args([
                 "--output",
@@ -59,7 +59,7 @@ fn direct_cover_saves_both_stages() -> Result<()> {
         let dir = cache.join(name);
         Ok(dir.join(fs::read_to_string(dir.join("refs/main"))?.trim()))
     };
-    let mut command = Command::new(env!("CARGO_BIN_EXE_yue2_rs"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_yue2"));
     command
         .args(["generate", "--sheetsage-model"])
         .arg(adapter)

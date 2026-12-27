@@ -1,12 +1,12 @@
 //! Native artifacts: NumPy arrays, float WAV, and CoreAudio 24-bit FLAC.
 pub use crate::checkpoint::sha256_file;
 use crate::{Result, invalid, tensor::Tensor};
+pub use native::audio::save_flac;
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Read, Write},
     path::Path,
 };
-pub use yue_native::audio::save_flac;
 
 fn npy_header(writer: &mut impl Write, descr: &str, shape: &[usize]) -> Result<()> {
     let dimensions = shape
