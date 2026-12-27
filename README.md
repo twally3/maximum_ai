@@ -20,6 +20,8 @@ All dependencies are local workspace crates. Neither executable requires Python,
 
 All three crates enable `metal` by default. This builds the Metal bridge and keeps Accelerate available for CPU execution. CPU-only builds skip the bridge, shaders and Metal frameworks. They still require macOS.
 
+The [shared Metal bridge](native/src/metal.h) provides the device queue, buffer helpers, matrix multiplication and tiled attention. Keep model-specific operations in their project. [YuE2](yue2/src/apple) owns its transformer kernels, weight and KV caches, and VAE graph. [SheetSage2](sheetsage2/src/ops.rs) uses the shared bridge without building YuE2 or linking MPSGraph.
+
 YuE2 also enables `covers` by default. This adds SheetSage2 for direct audio transcription. External ABC scores work in every build.
 
 | YuE2 build | Command |

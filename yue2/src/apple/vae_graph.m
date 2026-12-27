@@ -1,6 +1,5 @@
 // FP32 Oobleck decoder: a GPU-resident graph, with one host transfer per tile.
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#import "metal.h"
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,10 +28,11 @@ static MPSGraphTensor *constant(MPSGraph *g, const float *data, size_t count, NS
 void *yue2_vae_graph_create(const Yue2VaeNode *nodes, size_t count, size_t frames, size_t channels) {
     @autoreleasepool {
         @try {
-            id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+            id<MTLCommandQueue> queue = maximum_metal_queue();
+            id<MTLDevice> device = queue.device;
             if (!device || !count) return NULL;
             Yue2VaeGraph *program = [Yue2VaeGraph new];
-            program.queue = [device newCommandQueue];
+            program.queue = queue;
             program.graph = [MPSGraph new];
             MPSGraph *g = program.graph;
             program.inputFrames = frames;
@@ -106,7 +106,7 @@ void *yue2_vae_graph_create(const Yue2VaeNode *nodes, size_t count, size_t frame
             program.output = values.lastObject;
             program.outputFrames = nodes[count-1].frames;
             program.outputChannels = nodes[count-1].channels_out;
-            MTLResourceOptions storage = device.hasUnifiedMemory ? MTLResourceStorageModeShared : MTLResourceStorageModeManaged;
+            MTLResourceOptions storage = maximum_metal_host_storage();
             program.inputBuffer = [device newBufferWithLength:frames*channels*sizeof(float) options:storage];
             if (!program.queue || !program.inputBuffer) return NULL;
             return (__bridge_retained void *)program;
