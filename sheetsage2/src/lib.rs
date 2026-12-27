@@ -6,6 +6,7 @@ mod export;
 mod features;
 mod notation;
 mod ops;
+pub mod releases;
 mod spelling;
 mod tokens;
 
@@ -15,18 +16,13 @@ pub use native::{
     Error, Result,
     runtime::{Attention, Backend, ComputeConfig},
 };
-use native::{
-    audio,
-    checkpoint::{Weights, resolve_model_with_options, sha256_file},
-    invalid, json,
-    tensor::Tensor,
-};
+use native::{audio, checkpoint::Weights, invalid, json, tensor::Tensor};
 use std::path::{Path, PathBuf};
 pub use tokens::{DEFAULT_PROMPTS, PROMPTS};
 
 pub const RATE: usize = 24000;
-pub const MODEL: &str = "m-a-p/SheetSage2";
-pub const REVISION: &str = "fc5537d158e6045d5f45b3410c831fce638ca4c1";
+pub const MODEL: &str = releases::ADAPTER.id;
+pub const REVISION: &str = releases::ADAPTER.revision;
 pub const WINDOW: usize = 300 * RATE;
 
 #[derive(Clone, Debug)]
@@ -56,11 +52,13 @@ impl SheetSage2 {
     /// Load a local or Hub checkpoint. The released adapter pins its MERT parent.
     pub fn load(options: &ModelOptions) -> Result<Self> {
         let compute = options.compute.resolve(cfg!(feature = "metal"))?;
-        let revision = options
-            .revision
-            .as_deref()
-            .or_else(|| (options.model == Path::new(MODEL)).then_some(REVISION));
-        let dir = resolve_model_with_options(&options.model, revision, options.local_files_only)?;
+        let cache = checkpoints::Cache::workspace(options.local_files_only)?;
+        let adapter = cache.resolve(
+            &releases::ADAPTER,
+            &options.model,
+            options.revision.as_deref(),
+        )?;
+        let dir = adapter.path();
         let cfg = json::read(dir.join("config.json"))?;
         if cfg.get("model_type")?.string()? != "sheetsage2"
             || cfg.get("tokenizer_schema_version")?.string()? != "v1"
@@ -107,14 +105,7 @@ impl SheetSage2 {
                 "Unsupported MERT subsampling or normalization configuration",
             ));
         }
-        if options.model == Path::new(MODEL)
-            && revision == Some(REVISION)
-            && sha256_file(dir.join("model.safetensors"))?
-                != "b235f68091a5f5b644000f2b5acb57d1e70432aca2b34ab1b9cf27236e1f4274"
-        {
-            return Err(invalid("SheetSage2 adapter checksum mismatch"));
-        }
-        let weights = Weights::open(&dir)?;
+        let weights = Weights::open(dir)?;
         let encoder = match cfg.get("weights_format")?.string()? {
             "merged" => {
                 if options.base_model.is_some() {
@@ -130,23 +121,15 @@ impl SheetSage2 {
                 let base = options
                     .base_model
                     .as_deref()
-                    .unwrap_or(Path::new("m-a-p/MERT-v2-FullSong"));
-                let path = resolve_model_with_options(
-                    base,
-                    Some(cfg.get("base_model_revision")?.string()?),
-                    options.local_files_only,
-                )?;
-                if sha256_file(path.join("model.safetensors"))?
-                    != cfg.get("base_model_sha256")?.string()?
-                {
-                    return Err(invalid(
-                        "MERT parent digest does not match SheetSage2 configuration",
-                    ));
-                }
+                    .unwrap_or(Path::new(releases::MERT.id));
+                let revision = cfg.get("base_model_revision")?.string()?;
+                let parent = cache.resolve(&releases::MERT, base, Some(revision))?;
+                parent
+                    .require_weight("model.safetensors", cfg.get("base_model_sha256")?.string()?)?;
                 let scale = cfg.get("lora_alpha")?.f64()? as f32 / 64.;
                 encoder::Encoder {
                     compute,
-                    base: Weights::open(path)?,
+                    base: Weights::open(parent.path())?,
                     scale: Some(scale),
                 }
             }

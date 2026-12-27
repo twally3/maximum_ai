@@ -35,8 +35,8 @@ MPSGraph FP32 VAE. Each run started a new test process. Times are in seconds.
 ## Reproduce
 
 Use the same local snapshots under `models/<owner>--<model>/<commit>/`.
-The cover test reads the two YuE2 revisions from the local `refs/main` files.
-Check these values before comparing times.
+The inference and cover tests now use the pinned project defaults in offline mode.
+Check that the release pins match these values before comparing times.
 
 | Repository | Commit |
 | --- | --- |

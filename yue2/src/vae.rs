@@ -656,7 +656,20 @@ impl Vae {
         runtime: RuntimeConfig,
     ) -> Result<Self> {
         let runtime = runtime.resolve()?;
-        let path = path.as_ref();
+        let snapshot = checkpoints::Cache::workspace(true)?.resolve(
+            &crate::releases::VAE,
+            path.as_ref(),
+            None,
+        )?;
+        Self::open_verified(&snapshot, decoder_only, runtime)
+    }
+
+    pub(crate) fn open_verified(
+        snapshot: &checkpoints::Snapshot,
+        decoder_only: bool,
+        runtime: RuntimeConfig,
+    ) -> Result<Self> {
+        let path = snapshot.path();
         let v = json::read(path.join("config.json"))?;
         if v.text_or("model_type", "yue2_vae")? != "yue2_vae" {
             return Err(invalid("Expected YuE2 VAE checkpoint"));

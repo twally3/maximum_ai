@@ -1,19 +1,22 @@
 //! Fixed-size inference run for comparing changes to model and backend code.
-use std::path::Path;
+use checkpoints::Cache;
 use yue2::{
     Result, json,
     pipeline::Pipeline,
     protocol::{Cot, SongRequest},
+    releases,
 };
 
 #[test]
 #[ignore = "requires the pinned YuE2 and VAE checkpoints and a release build"]
 fn fixed_length_inference() -> Result<()> {
-    // Absolute paths ensure missing snapshots fail without a Hub request.
-    let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("../models");
-    let mut pipe = Pipeline::from_pretrained(
-        cache.join("m-a-p--YuE2-3B/8f24312f187763b9854adeec87e437e2b03bbff1"),
-        cache.join("m-a-p--YuE2-Vae/152733a19ad43aa67e367f9b5503ef8075bb5126"),
+    let mut pipe = Pipeline::from_cache(
+        &Cache::workspace(true)?,
+        releases::TRANSFORMER.id,
+        releases::VAE.id,
+        None,
+        None,
+        Default::default(),
     )?;
     let mut request = SongRequest::from_json(&json::parse(include_str!("../examples/song.json"))?)?;
     request.cot = Cot::Off;

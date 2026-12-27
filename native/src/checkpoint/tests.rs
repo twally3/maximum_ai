@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_dir::TestDir;
-use std::{fs, process::Command};
+use std::fs;
 
 fn write_shard(path: &Path, header: &str, data: &[u8]) -> Result<()> {
     let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
@@ -86,63 +86,5 @@ fn rejects_invalid_safetensors_before_exposing_views() -> Result<()> {
         write_shard(&path, header, &[0; 4])?;
         assert!(Weights::open(&dir.0).is_err(), "{header}");
     }
-    Ok(())
-}
-
-#[test]
-fn sha256_matches_known_file_digests() -> Result<()> {
-    let dir = TestDir::new();
-    let path = dir.0.join("weights");
-    fs::write(&path, b"abc")?;
-    assert_eq!(
-        sha256_file(&path)?,
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    // One byte past the read buffer, cross-checked with shasum -a 256.
-    fs::write(&path, vec![0; 1_048_577])?;
-    assert_eq!(
-        sha256_file(&path)?,
-        "2cb74edba754a81d121c9db6833704a8e7d417e5b13d1a19f4a52f007d644264"
-    );
-    Ok(())
-}
-
-#[test]
-fn offline_resolution_uses_complete_local_revisions() -> Result<()> {
-    // Only the child changes working directory. Never touch the real model cache.
-    const CHILD: &str = "NATIVE_TEST_CACHE_CHILD";
-    if let Some(root) = std::env::var_os(CHILD) {
-        assert_eq!(std::env::current_dir()?, Path::new(&root).canonicalize()?);
-    } else {
-        let dir = TestDir::new();
-        let output = Command::new(std::env::current_exe()?)
-            .current_dir(&dir.0)
-            .env(CHILD, &dir.0)
-            .args([
-                "--exact",
-                "checkpoint::tests::offline_resolution_uses_complete_local_revisions",
-            ])
-            .output()?;
-        assert!(output.status.success(), "{output:?}");
-        assert!(dir.0.join("models").is_dir());
-        return Ok(());
-    }
-    let commit = "0123456789abcdef0123456789abcdef01234567";
-    let cache = Path::new("models/test--tiny");
-    let snapshot = cache.join(commit);
-    let resolve = |rev| resolve_model_with_options(Path::new("test/tiny"), rev, true);
-    assert!(resolve(None).is_err());
-    fs::create_dir_all(cache.join("refs"))?;
-    fs::write(cache.join("refs/main"), commit)?;
-    fs::create_dir(&snapshot)?;
-    fs::write(snapshot.join("revision.txt"), commit)?;
-    fs::write(snapshot.join("config.json"), "{}")?;
-    assert!(resolve(None).is_err(), "missing weights");
-    write_shard(&snapshot.join("model.safetensors"), "{}", &[])?;
-    assert_eq!(resolve(None)?, snapshot.canonicalize()?);
-    assert!(resolve(Some("unavailable")).is_err());
-    fs::remove_file(cache.join("refs/main"))?;
-    assert_eq!(resolve(Some(commit))?, snapshot.canonicalize()?);
-    assert!(resolve(None).is_err());
     Ok(())
 }

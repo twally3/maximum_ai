@@ -1,5 +1,5 @@
 //! Direct audio covers, including the handoff from transcription to generation.
-use std::{fs, path::Path, process::Command};
+use std::{fs, process::Command};
 use yue2::{Result, audio, json, pipeline::SymbolicPlan, tensor::Tensor};
 
 #[test]
@@ -48,27 +48,8 @@ fn rejects_conflicting_cover_sources_and_modes() {
 #[test]
 #[ignore = "requires the four cached models, Core Audio and a release build"]
 fn direct_cover_saves_both_stages() -> Result<()> {
-    // Use local paths so an integration test never downloads missing weights.
-    let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("../models");
-    let adapter = cache.join("m-a-p--SheetSage2").join(sheetsage2::REVISION);
-    let metadata = json::read(adapter.join("config.json"))?;
-    let mert = cache
-        .join("m-a-p--MERT-v2-FullSong")
-        .join(metadata.get("base_model_revision")?.string()?);
-    let cached_main = |name: &str| -> Result<_> {
-        let dir = cache.join(name);
-        Ok(dir.join(fs::read_to_string(dir.join("refs/main"))?.trim()))
-    };
     let mut command = Command::new(env!("CARGO_BIN_EXE_yue2"));
-    command
-        .args(["generate", "--sheetsage-model"])
-        .arg(adapter)
-        .arg("--mert-model")
-        .arg(mert)
-        .arg("--model")
-        .arg(cached_main("m-a-p--YuE2-3B")?)
-        .arg("--vae")
-        .arg(cached_main("m-a-p--YuE2-Vae")?);
+    command.args(["generate", "--local-files-only"]);
 
     let root = std::env::temp_dir().join(format!("yue2-cover-{}", std::process::id()));
     fs::create_dir(&root)?;

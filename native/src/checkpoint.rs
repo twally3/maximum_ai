@@ -4,7 +4,6 @@ use std::{
     collections::BTreeMap,
     ffi::c_void,
     fs::File,
-    io::{BufReader, Read},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
@@ -12,165 +11,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-
-/// Resolve a local export or download checkpoint data using macOS's system curl.
-pub fn resolve_model(model: &Path, revision: Option<&str>) -> Result<PathBuf> {
-    resolve_model_with_options(model, revision, false)
-}
-
-pub fn resolve_model_with_options(
-    model: &Path,
-    revision: Option<&str>,
-    local_files_only: bool,
-) -> Result<PathBuf> {
-    if model.is_dir() {
-        return Ok(model.canonicalize()?);
-    }
-    let id = model
-        .to_str()
-        .ok_or_else(|| invalid("Model identifier is not UTF-8"))?;
-    if model.is_absolute() || id.starts_with('.') {
-        return Err(invalid(format!(
-            "Missing model directory {}",
-            model.display()
-        )));
-    }
-    let parts: Vec<_> = id.split('/').collect();
-    if parts.len() != 2
-        || parts.iter().any(|s| {
-            s.is_empty()
-                || *s == "."
-                || *s == ".."
-                || !s
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        })
-    {
-        return Err(invalid(
-            "Use a local checkpoint directory or owner/model Hub identifier",
-        ));
-    }
-    let short = PathBuf::from("models").join(parts[1]);
-    if parts[0] == "m-a-p"
-        && short.join("config.json").is_file()
-        && short.join("model.safetensors").is_file()
-    {
-        let saved = std::fs::read_to_string(short.join("revision.txt")).unwrap_or_default();
-        if revision.is_none() || revision.is_some_and(|r| r == saved.trim()) {
-            return Ok(short.canonicalize()?);
-        }
-    }
-    fn encode(s: &str) -> String {
-        s.bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect()
-    }
-    let rev = encode(revision.unwrap_or("main"));
-    let cache = PathBuf::from("models").join(format!("{}--{}", parts[0], parts[1]));
-    let reference = cache.join("refs").join(&rev);
-    let is_commit = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let saved = if revision.is_some_and(is_commit) {
-        revision.unwrap().to_owned()
-    } else {
-        std::fs::read_to_string(&reference)
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    };
-    if is_commit(&saved) {
-        let local = cache.join(&saved);
-        if local.join("config.json").is_file()
-            && local.join("revision.txt").is_file()
-            && (local.join("model.safetensors").is_file()
-                || local.join("model.safetensors.index.json").is_file())
-        {
-            return Ok(local.canonicalize()?);
-        }
-    }
-    if local_files_only {
-        return Err(invalid(format!("No cached checkpoint for {id} at {rev}")));
-    }
-    let url = format!("https://huggingface.co/api/models/{id}/revision/{rev}");
-    let output = std::process::Command::new("/usr/bin/curl")
-        .args(["--fail", "--location", "--silent", "--show-error", &url])
-        .output()?;
-    if !output.status.success() {
-        return Err(invalid(format!(
-            "Unable to resolve {id}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    let metadata = json::parse(std::str::from_utf8(&output.stdout)?)?;
-    let commit = metadata.get("sha")?.string()?;
-    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(invalid("Invalid model commit identity"));
-    }
-    let directory = cache.join(commit);
-    std::fs::create_dir_all(&directory)?;
-    for value in metadata.get("siblings")?.array()? {
-        let name = value.get("rfilename")?.string()?;
-        let component = Path::new(name);
-        let ordinary = component.components().count() == 1
-            && ([
-                "config.json",
-                "qwen.tiktoken",
-                "yue2_generation_config.json",
-                "weights_manifest.json",
-                "model.safetensors.index.json",
-                "LICENSE",
-                "THIRD_PARTY_NOTICES.md",
-            ]
-            .contains(&name)
-                || name.ends_with(".safetensors"));
-        let license = [
-            "licenses/SnakeBeta-NVIDIA-MIT.txt",
-            "licenses/stable-audio-tools-MIT.txt",
-        ]
-        .contains(&name);
-        if !ordinary && !license {
-            continue;
-        }
-        let target = directory.join(name);
-        if target.exists() {
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temporary = target.with_extension("part");
-        let url = format!("https://huggingface.co/{id}/resolve/{commit}/{name}");
-        eprintln!("Downloading {id}/{name}");
-        let status = std::process::Command::new("/usr/bin/curl")
-            .args([
-                "--fail",
-                "--location",
-                "--retry",
-                "3",
-                "--continue-at",
-                "-",
-                "--output",
-            ])
-            .arg(&temporary)
-            .arg(url)
-            .status()?;
-        if !status.success() {
-            return Err(invalid(format!(
-                "Checkpoint download failed for {name}; the partial file is retained for resuming"
-            )));
-        }
-        std::fs::rename(temporary, target)?;
-    }
-    std::fs::write(directory.join("revision.txt"), format!("{commit}\n"))?;
-    std::fs::create_dir_all(reference.parent().unwrap())?;
-    std::fs::write(reference, format!("{commit}\n"))?;
-    Ok(directory.canonicalize()?)
-}
 
 unsafe extern "C" {
     fn mmap(
@@ -323,27 +163,36 @@ pub struct Weights {
     tensors: BTreeMap<String, Weight>,
     pub directory: PathBuf,
 }
+/// The exact files the loader maps, shared with checkpoint verification.
+pub fn weight_files(path: &Path) -> Result<Vec<String>> {
+    let index = path.join("model.safetensors.index.json");
+    let files: Vec<String> = if index.exists() {
+        let v = json::read(index)?;
+        v.get("weight_map")?
+            .object()?
+            .values()
+            .map(|v| v.string().map(str::to_owned))
+            .collect::<Result<std::collections::BTreeSet<_>>>()?
+            .into_iter()
+            .collect()
+    } else {
+        vec!["model.safetensors".into()]
+    };
+    if files.is_empty()
+        || files.iter().any(|file| {
+            !file.ends_with(".safetensors") || Path::new(file).file_name() != Some(file.as_ref())
+        })
+    {
+        return Err(invalid("Invalid or empty safetensors shard list"));
+    }
+    Ok(files)
+}
+
 impl Weights {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let index = path.join("model.safetensors.index.json");
-        let files: Vec<String> = if index.exists() {
-            let v = json::read(index)?;
-            v.get("weight_map")?
-                .object()?
-                .values()
-                .map(|v| v.string().map(str::to_owned))
-                .collect::<Result<std::collections::BTreeSet<_>>>()?
-                .into_iter()
-                .collect()
-        } else {
-            vec!["model.safetensors".into()]
-        };
         let mut tensors = BTreeMap::new();
-        for file in files {
-            if Path::new(&file).components().count() != 1 {
-                return Err(invalid("Invalid shard path"));
-            }
+        for file in weight_files(path)? {
             let map = Arc::new(Mapping::open(&path.join(file))?);
             let bytes = map.bytes();
             let header = usize::try_from(u64::from_le_bytes(bytes[..8].try_into()?))?;
@@ -435,33 +284,5 @@ impl Weights {
         Ok(w)
     }
 }
-unsafe extern "C" {
-    fn CC_SHA256_Init(context: *mut u32) -> i32;
-    fn CC_SHA256_Update(context: *mut u32, data: *const u8, len: u32) -> i32;
-    fn CC_SHA256_Final(digest: *mut u8, context: *mut u32) -> i32;
-}
-pub fn sha256_file(path: impl AsRef<Path>) -> Result<String> {
-    let mut file = BufReader::new(File::open(path)?);
-    let mut context = [0u32; 28];
-    unsafe {
-        CC_SHA256_Init(context.as_mut_ptr());
-    }
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        unsafe {
-            CC_SHA256_Update(context.as_mut_ptr(), buffer.as_ptr(), n as u32);
-        }
-    }
-    let mut digest = [0u8; 32];
-    unsafe {
-        CC_SHA256_Final(digest.as_mut_ptr(), context.as_mut_ptr());
-    }
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
-}
-
 #[cfg(test)]
 mod tests;

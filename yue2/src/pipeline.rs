@@ -9,11 +9,7 @@ use crate::{
     tokenizer::Tokenizer,
     vae::Vae,
 };
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::{collections::BTreeMap, path::Path, time::Instant};
 
 #[derive(Clone)]
 pub struct SymbolicPlan {
@@ -195,61 +191,24 @@ fn timing(g: &Generated, runtime: &RuntimeConfig) -> Value {
         ("execution", runtime.compute.backend_name().into()),
     ])
 }
-pub(crate) fn verify_weights(path: &Path) -> Result<Value> {
-    let manifest = path.join("weights_manifest.json");
-    let v = if manifest.exists() {
-        json::read(manifest)?
-    } else {
-        let mut entries = BTreeMap::new();
-        for e in std::fs::read_dir(path)? {
-            let e = e?;
-            let p = e.path();
-            if p.extension().is_some_and(|s| s == "safetensors") {
-                entries.insert(
-                    e.file_name().to_string_lossy().into_owned(),
-                    json::object([
-                        ("bytes", e.metadata()?.len().into()),
-                        ("sha256", audio::sha256_file(&p)?.into()),
-                    ]),
-                );
-            }
-        }
-        json::object([("files", Value::Object(entries))])
-    };
-    if v.get("files")?.object()?.is_empty() {
-        return Err(invalid("No model weights"));
-    }
-    for (name, entry) in v.get("files")?.object()? {
-        if Path::new(name).components().count() != 1 {
-            return Err(invalid("Invalid weight manifest filename"));
-        }
-        let p = path.join(name);
-        if p.metadata()?.len() != entry.get("bytes")?.u64()?
-            || audio::sha256_file(p)? != entry.get("sha256")?.string()?
-        {
-            return Err(invalid(format!("Checkpoint integrity failed for {name}")));
-        }
-    }
-    Ok(json::object([
-        ("files", v.get("files")?.clone()),
-        (
-            "config_sha256",
-            audio::sha256_file(path.join("config.json"))?.into(),
-        ),
-    ]))
-}
 pub struct Pipeline {
     runtime: RuntimeConfig,
     pub generation_config: GenerationConfig,
     pub vae_core_frames: usize,
-    model_path: PathBuf,
-    vae_path: PathBuf,
+    transformer: checkpoints::Snapshot,
+    decoder: checkpoints::Snapshot,
     pub tokenizer: Tokenizer,
     model: Option<Model>,
     vae: Option<Vae>,
-    weights: Value,
 }
 impl Pipeline {
+    fn weight_identity(&self) -> Value {
+        json::object([
+            ("mot", self.transformer.identity().clone()),
+            ("vae", self.decoder.identity().clone()),
+        ])
+    }
+
     pub fn close(&mut self) {
         self.model = None;
         self.vae = None;
@@ -261,7 +220,7 @@ impl Pipeline {
             semantic,
             latents,
             config: self.generation_config.json(),
-            weights: self.weights.clone(),
+            weights: self.weight_identity(),
             timing: json::object([] as [(&str, Value); 0]),
         }
     }
@@ -283,38 +242,44 @@ impl Pipeline {
         vae_revision: Option<&str>,
         runtime: RuntimeConfig,
     ) -> Result<Self> {
+        let cache = checkpoints::Cache::workspace(false)?;
+        Self::from_cache(&cache, model, vae, revision, vae_revision, runtime)
+    }
+    pub fn from_cache(
+        cache: &checkpoints::Cache,
+        model: impl AsRef<Path>,
+        vae: impl AsRef<Path>,
+        revision: Option<&str>,
+        vae_revision: Option<&str>,
+        runtime: RuntimeConfig,
+    ) -> Result<Self> {
         let runtime = runtime.resolve()?;
-        let model_path = crate::checkpoint::resolve_model(model.as_ref(), revision)?;
-        let vae_path = crate::checkpoint::resolve_model(vae.as_ref(), vae_revision)?;
         eprintln!("Verifying checkpoints");
-        let weights = json::object([
-            ("mot", verify_weights(&model_path)?),
-            ("vae", verify_weights(&vae_path)?),
-        ]);
-        let config_path = model_path.join("yue2_generation_config.json");
+        let model = cache.resolve(&crate::releases::TRANSFORMER, model.as_ref(), revision)?;
+        let vae = cache.resolve(&crate::releases::VAE, vae.as_ref(), vae_revision)?;
+        let config_path = model.path().join("yue2_generation_config.json");
         let generation_config = if config_path.exists() {
             GenerationConfig::from_json(&json::read(config_path)?)?
         } else {
             GenerationConfig::default()
         };
-        let tokenizer = Tokenizer::open(model_path.join("qwen.tiktoken"))?;
+        let tokenizer = Tokenizer::open(model.path().join("qwen.tiktoken"))?;
         eprintln!("Matrix backend: {}", runtime.compute.backend_name());
         Ok(Self {
             runtime,
-            model_path,
-            vae_path,
+            transformer: model,
+            decoder: vae,
             tokenizer,
             generation_config,
             vae_core_frames: 512,
             model: None,
             vae: None,
-            weights,
         })
     }
     fn model(&mut self) -> Result<&Model> {
         if self.model.is_none() {
             eprintln!("Loading YuE2 transformer");
-            self.model = Some(Model::open_with_runtime(&self.model_path, self.runtime)?);
+            self.model = Some(Model::open_verified(&self.transformer, self.runtime)?);
         }
         Ok(self.model.as_ref().unwrap())
     }
@@ -444,7 +409,7 @@ impl Pipeline {
     pub fn decode(&mut self, latents: &Tensor, full: bool) -> Result<Tensor> {
         if self.vae.is_none() {
             eprintln!("Loading stereo VAE");
-            self.vae = Some(Vae::open_with_runtime(&self.vae_path, true, self.runtime)?);
+            self.vae = Some(Vae::open_verified(&self.decoder, true, self.runtime)?);
             eprintln!("VAE decoder: {}", self.vae.as_ref().unwrap().backend_name());
         }
         let vae = self.vae.as_ref().unwrap();
@@ -509,7 +474,7 @@ impl Pipeline {
             semantic,
             latents,
             config,
-            weights: self.weights.clone(),
+            weights: self.weight_identity(),
             timing,
         })
     }

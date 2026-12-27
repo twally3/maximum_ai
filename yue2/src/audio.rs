@@ -1,6 +1,6 @@
 //! Native artifacts: NumPy arrays, float WAV, and CoreAudio 24-bit FLAC.
-pub use crate::checkpoint::sha256_file;
 use crate::{Result, invalid, tensor::Tensor};
+pub use checkpoints::sha256_file;
 pub use native::audio::save_flac;
 use std::{
     fs::File,

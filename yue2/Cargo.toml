@@ -11,6 +11,7 @@ metal = ["native/metal", "sheetsage2?/metal"]
 covers = ["dep:sheetsage2"]
 
 [dependencies]
+checkpoints.workspace = true
 native.workspace = true
 sheetsage2 = { workspace = true, optional = true }
 

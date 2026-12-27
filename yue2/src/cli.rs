@@ -80,6 +80,7 @@ Usage: yue2 [generate|plan|decode] --output PATH [OPTIONS]
 {COVER_HELP}  --cot full|melody|off    Symbolic planning mode
   --model PATH_OR_ID      YuE2-3B checkpoint (default m-a-p/YuE2-3B)
   --vae PATH_OR_ID        Stereo VAE checkpoint (default m-a-p/YuE2-Vae)
+  --local-files-only      Use only cached checkpoints for all stages
   --revision COMMIT       Pin the transformer revision
   --vae-revision COMMIT   Pin the VAE revision
   --seed INTEGER          Request-local seed
@@ -92,6 +93,12 @@ Usage: yue2 [generate|plan|decode] --output PATH [OPTIONS]
 Run cargo run --release --example generate -- --output outputs/create"
             );
             return Ok(0);
+        }
+        if arg == "--local-files-only" {
+            if flags.insert(arg, String::new()).is_some() {
+                return Err(invalid("Duplicate --local-files-only"));
+            }
+            continue;
         }
         if arg == "--cover-audio" || TRANSCRIPTION_OPTIONS.contains(&arg.as_str()) {
             if !cfg!(feature = "covers") {
@@ -167,8 +174,14 @@ Run cargo run --release --example generate -- --output outputs/create"
     if output.exists() {
         return Err(invalid("Choose a fresh output directory"));
     }
-    let model = flags.get("--model").map_or("m-a-p/YuE2-3B", String::as_str);
-    let vae = flags.get("--vae").map_or("m-a-p/YuE2-Vae", String::as_str);
+    let local_files_only = flags.contains_key("--local-files-only");
+    let cache = checkpoints::Cache::workspace(local_files_only)?;
+    let model = flags
+        .get("--model")
+        .map_or(crate::releases::TRANSFORMER.id, String::as_str);
+    let vae = flags
+        .get("--vae")
+        .map_or(crate::releases::VAE.id, String::as_str);
     let core_frames = flags
         .get("--vae-core-frames")
         .map_or(Ok(512), |s| s.parse::<usize>())?;
@@ -179,13 +192,13 @@ Run cargo run --release --example generate -- --output outputs/create"
         let latent = flags
             .get("--latent")
             .ok_or_else(|| invalid("decode requires --latent"))?;
-        let vae_path = crate::checkpoint::resolve_model(
+        let snapshot = cache.resolve(
+            &crate::releases::VAE,
             std::path::Path::new(vae),
             flags.get("--vae-revision").map(String::as_str),
         )?;
-        crate::pipeline::verify_weights(&vae_path)?;
         eprintln!("Matrix backend: {}", runtime.compute.backend_name());
-        let decoder = crate::vae::Vae::open_with_runtime(vae_path, true, runtime)?;
+        let decoder = crate::vae::Vae::open_verified(&snapshot, true, runtime)?;
         let mut audio = decoder.decode_tiled(&audio::load_tensor(latent)?, core_frames, 16)?;
         for v in &mut audio.data {
             *v = v.clamp(-1., 1.);
@@ -230,6 +243,7 @@ Run cargo run --release --example generate -- --output outputs/create"
             return Err(invalid("--cover-audio requires cot=melody or full"));
         }
         let mut model = sheetsage2::ModelOptions {
+            local_files_only,
             compute: runtime.compute,
             ..Default::default()
         };
@@ -256,7 +270,8 @@ Run cargo run --release --example generate -- --output outputs/create"
     } else {
         None
     };
-    let mut pipe = Pipeline::with_runtime(
+    let mut pipe = Pipeline::from_cache(
+        &cache,
         model,
         vae,
         flags.get("--revision").map(String::as_str),

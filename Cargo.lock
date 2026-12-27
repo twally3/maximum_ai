@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "checkpoints"
+version = "0.1.0"
+dependencies = [
+ "native",
+]
+
+[[package]]
 name = "native"
 version = "0.1.0"
 
@@ -10,6 +17,7 @@ version = "0.1.0"
 name = "sheetsage2"
 version = "0.1.0"
 dependencies = [
+ "checkpoints",
  "native",
 ]
 
@@ -17,6 +25,7 @@ dependencies = [
 name = "yue2"
 version = "0.1.0"
 dependencies = [
+ "checkpoints",
  "native",
  "sheetsage2",
 ]

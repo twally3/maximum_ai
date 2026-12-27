@@ -12,13 +12,14 @@ cargo build --workspace --release
 | --- | --- |
 | [sheetsage2](sheetsage2) | Recording to ABC, MIDI and timed annotations, with a standalone CLI and Rust library |
 | [yue2](yue2) | YuE2 generation, score planning and audio decoding |
+| [checkpoints](checkpoints) | Hugging Face downloads, repository-local snapshots and SHA-256 verification |
 | [native](native) | Shared memory-mapped safetensors, JSON, Core Audio, Accelerate and Metal kernels |
 
 All dependencies are local workspace crates. Neither executable requires Python, FFmpeg, a package manager or downloaded model code. Commands below use the workspace root as the working directory. The model cache lives under `models/`. Choose a fresh directory for each output.
 
 ## Build features
 
-All three crates enable `metal` by default. This builds the Metal bridge and keeps Accelerate available for CPU execution. CPU-only builds skip the bridge, shaders and Metal frameworks. They still require macOS.
+`native`, `sheetsage2` and `yue2` enable `metal` by default. This builds the Metal bridge and keeps Accelerate available for CPU execution. CPU-only builds skip the bridge, shaders and Metal frameworks. They still require macOS.
 
 The [shared Metal bridge](native/src/metal.h) provides the device queue, buffer helpers, matrix multiplication and tiled attention. Keep model-specific operations in their project. [YuE2](yue2/src/apple) owns its transformer kernels, weight and KV caches, and VAE graph. [SheetSage2](sheetsage2/src/ops.rs) uses the shared bridge without building YuE2 or linking MPSGraph.
 
@@ -66,6 +67,21 @@ let runtime = RuntimeConfig {
 let pipeline = Pipeline::with_runtime("m-a-p/YuE2-3B", "m-a-p/YuE2-Vae", None, None, runtime)?;
 ```
 
+## Checkpoints
+
+Run the CLIs from the workspace root. Both use `models/<owner>--<model>/<commit>/`. The [SheetSage2 releases](sheetsage2/src/releases.rs) and [YuE2 releases](yue2/src/releases.rs) specify the default Hub commits, required files and SHA-256 digests. The four defaults match the [inference baseline](BASELINE.md).
+
+On first use, the [checkpoints crate](checkpoints/src/lib.rs) downloads data and license files with macOS `/usr/bin/curl`. It resumes interrupted transfers and publishes a snapshot only after verification. It checks cached weights again on each load. Use `--local-files-only` to prevent network access, including both stages of a direct cover.
+
+```sh
+cargo run --release -p sheetsage2 -- source.wav --local-files-only --output outputs/score
+cargo run --release -p yue2 -- generate --local-files-only --output outputs/song
+```
+
+Use `--model` and `--vae` to select Hub IDs or directories under `models/`. Use `--revision` and `--vae-revision` to override the default commits. Named Hub revisions reuse the first resolved commit from `refs/`. For alternate Hub releases the resolver uses the supplied weight manifest or the Hub's LFS digests.
+
+For a custom export with different weights, supply `weights_manifest.json` from a trusted source. Use a `files` object keyed by each safetensors filename with `bytes` and `sha256` fields. A single-file export can also use a top-level `filename`, `bytes` and `sha256` record. If you specify a revision for a local directory, its `revision.txt` must match. The SheetSage2 adapter also checks its MERT parent's revision and digest.
+
 ## Cover a recording
 
 The [reference cover workflow](https://github.com/multimodal-art-projection/YuE/blob/main/docs/covers.md) passes editable ABC between the models. Start by transcribing a recording you have permission to use.
@@ -98,7 +114,7 @@ The standalone CLI defaults to full transcription. Core Audio decodes supported 
 
 ```sh
 cargo run --release -p sheetsage2 -- source.flac --output outputs/transcription \
-  --model models/SheetSage2 --base-model models/MERT-v2-FullSong --local-files-only
+  --local-files-only
 ```
 
 Without overrides the loader resolves [SheetSage2 at fc5537d](https://huggingface.co/m-a-p/SheetSage2/tree/fc5537d158e6045d5f45b3410c831fce638ca4c1) and its pinned [MERT-v2-FullSong parent](https://huggingface.co/m-a-p/MERT-v2-FullSong/tree/ef3b0e441d17b9f6ecd3b031d8d6d2d8f25fc683) on first use. Allow about 2.8 GB for these weights. The loader verifies the default adapter and checks the parent against the adapter configuration. A local merged v1 model can be supplied with `--model` alone. Checkpoint licenses apply separately.
@@ -155,7 +171,7 @@ cargo run --release --example generate -- --abc-file yue2/examples/score-jazz.ab
 
 These are the four generation examples from the source repository, with the original input files. They retain `audio.flac` (lossless PCM24), `score.abc`, exact planner and semantic token arrays, `latent.npy`, configuration, timings, and checkpoint identities. Existing output directories are refused and truncation produces a nonzero exit status. WAV float output is available through `audio::save_wav`.
 
-Checkpoints download through macOS's `/usr/bin/curl` on first use, then reuse that commit offline. Supply local directories with `--model` and `--vae`, or select Hub commits with `--revision` and `--vae-revision`. See the [inference baseline](BASELINE.md) for the exact revisions used in testing. Checkpoint weights and generated outputs are excluded from Git. Building requires Rust and Apple's Command Line Tools.
+See [Checkpoints](#checkpoints) for local paths, revision overrides and offline use. Git ignores checkpoint weights and generated outputs.
 
 Export a composition before rendering, or reuse the exact saved token IDs:
 

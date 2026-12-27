@@ -443,7 +443,19 @@ impl Model {
     }
     pub fn open_with_runtime(path: impl AsRef<Path>, runtime: RuntimeConfig) -> Result<Self> {
         let runtime = runtime.resolve()?;
-        let path = path.as_ref();
+        let snapshot = checkpoints::Cache::workspace(true)?.resolve(
+            &crate::releases::TRANSFORMER,
+            path.as_ref(),
+            None,
+        )?;
+        Self::open_verified(&snapshot, runtime)
+    }
+
+    pub(crate) fn open_verified(
+        snapshot: &checkpoints::Snapshot,
+        runtime: RuntimeConfig,
+    ) -> Result<Self> {
+        let path = snapshot.path();
         let c = Config::read(path.join("config.json"))?;
         let w = Weights::open(path)?;
         let embedding = w.checked("model.embed_tokens.weight", &[c.vocab_size, c.hidden_size])?;

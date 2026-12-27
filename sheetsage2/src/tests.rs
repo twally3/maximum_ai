@@ -225,12 +225,7 @@ fn attention_cache_prefix_matches_causal_batch() {
 }
 
 fn cached_model() -> Result<SheetSage2> {
-    let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("../models");
     SheetSage2::load(&ModelOptions {
-        model: cache.join("m-a-p--SheetSage2").join(REVISION),
-        base_model: Some(
-            cache.join("m-a-p--MERT-v2-FullSong/ef3b0e441d17b9f6ecd3b031d8d6d2d8f25fc683"),
-        ),
         local_files_only: true,
         ..Default::default()
     })
