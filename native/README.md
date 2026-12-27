@@ -1,0 +1,55 @@
+# native
+
+Shared macOS operations for the [maximum_ai workspace](../README.md). This library has no standalone CLI. Run commands from the workspace root.
+
+| Module | Responsibility |
+| --- | --- |
+| [tensor](src/tensor.rs) | Row-major FP32 tensors, BF16 rounding, activations, matrix multiplication and tiled attention |
+| [runtime](src/runtime.rs) | Per-model backend and attention settings |
+| [checkpoint](src/checkpoint.rs) | Memory-mapped safetensors, shard lists, tensor shapes and FP32, FP16 and BF16 data |
+| [audio](src/audio.rs) | Core Audio decoding, mono resampling and FLAC output |
+| [json](src/json.rs) | Parsing, validation and serialization of JSON data |
+
+Use [checkpoints](../checkpoints/README.md) to resolve and verify a snapshot before you call `Weights::open`. The loader maps the files in the verified directory. A weight view keeps its mapping alive.
+
+## Runtime settings
+
+Both model CLIs accept the following options. They default to `auto`.
+
+| Option | Behavior |
+| --- | --- |
+| `--backend auto` | Use Metal when available. Use Accelerate for CPU operations. |
+| `--backend cpu` | Run on the CPU even when Metal is available. |
+| `--backend metal` | Require a usable Metal device. Individual operations can still use Accelerate. |
+| `--attention auto` | Let the model select its attention implementation. |
+| `--attention cpu` | Run attention on the CPU. Other operations can use Metal. |
+| `--attention tiled` | Select tiled Metal attention for eligible operations. |
+
+An explicit Metal request needs the `metal` feature and a compatible device. Tiled Metal attention conflicts with `--backend cpu`.
+
+For a new model, inherit `native.workspace = true` under `[dependencies]`. Forward the project's `metal` feature to `native/metal`. Pass the project's feature setting to `ComputeConfig::resolve` before loading weights. Cargo can enable Metal on the shared crate through another workspace member.
+
+```rust
+use native::{Result, runtime::ComputeConfig};
+
+fn compute_for_model(requested: ComputeConfig) -> Result<ComputeConfig> {
+    requested.resolve(cfg!(feature = "metal"))
+}
+```
+
+## Metal operations
+
+[build.rs](build.rs) uses [metal_build.rs](metal_build.rs) to compile the Objective-C bridge with system Clang and embed [attention.metal](src/attention.metal). The CPU-only build skips these steps. Accelerate remains available in both builds.
+
+The [bridge interface](src/metal.h) exposes the device queue, reusable buffers, matrix operations and tiled attention. Hold the shared lock from encoding through completion when using scratch buffers or cached matrix kernels. Use separate buffer slots for values that must remain live together.
+
+Keep model-specific operations in the model crate. For example, [YuE2](../yue2/src/apple) builds its own transformer kernels and VAE graph. [SheetSage2](../sheetsage2/src/ops.rs) uses shared operations without linking MPSGraph.
+
+## Tests
+
+```sh
+cargo test --offline --locked -p native
+cargo test --offline --locked -p native --no-default-features
+```
+
+Run the [hardware tests](../README.md#tests) on a compatible Mac to check Metal against the CPU reference and test Core Audio.

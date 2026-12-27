@@ -1,0 +1,74 @@
+# checkpoints
+
+This [maximum_ai](../README.md) library resolves local exports and Hugging Face snapshots. It checks SHA-256 digests with macOS CommonCrypto and uses the system `/usr/bin/curl` for downloads. It has no standalone CLI.
+
+## Download and reuse models
+
+Run the model CLI from the workspace root. A first run downloads model data and the available license files. These are the default releases.
+
+| Project | Checkpoints | Release definitions |
+| --- | --- | --- |
+| [YuE2](../yue2/README.md) | YuE2-3B and YuE2-Vae | [Transformer and decoder](../yue2/src/releases.rs) |
+| [SheetSage2](../sheetsage2/README.md) | SheetSage2 and MERT-v2-FullSong | [Adapter and parent](../sheetsage2/src/releases.rs) |
+
+The [inference baseline](../BASELINE.md#reproduce) lists the four default commits. Direct audio covers use all four. Standalone YuE2 decoding only needs the VAE.
+
+The cache stores each snapshot under `models/<owner>--<model>/<commit>/`. It stages downloads in a separate `.part` directory and resumes interrupted transfers. The resolver verifies files before publishing the snapshot. It checks cached weights again on each load.
+
+To prevent downloads, pass `--local-files-only` to the model CLI. For example, after caching both YuE2 checkpoints, run
+
+```sh
+cargo run --release -p yue2 -- generate --local-files-only --output outputs/offline-song
+```
+
+Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag after `--` to control model downloads.
+
+## Select a snapshot
+
+| CLI | Checkpoint | Source option | Revision option |
+| --- | --- | --- | --- |
+| YuE2 | Transformer | `--model` | `--revision` |
+| YuE2 | Decoder | `--vae` | `--vae-revision` |
+| SheetSage2 | Adapter | `--model` | `--revision` |
+| SheetSage2 | MERT parent | `--base-model` | From adapter configuration |
+| YuE2 with `--cover-audio` | Adapter | `--sheetsage-model` | `--sheetsage-revision` |
+| YuE2 with `--cover-audio` | MERT parent | `--mert-model` | From adapter configuration |
+
+Specify an `owner/model` ID or a directory under the workspace's `models/`. Default IDs select pinned commits. Other IDs default to `main`. Named revisions reuse the commit saved under `refs/`. Specify a commit to select another version. For local directories, an explicit revision must match `revision.txt`.
+
+## Verify files
+
+The model project specifies the default commit and required SHA-256 digests. A local manifest cannot override a release pin. The SheetSage2 adapter also specifies its parent's revision and weight digest.
+
+For an alternate Hub revision, the resolver can use the supplied weight manifest or the Hub's LFS digests. For a custom export with different weights, supply a trusted `weights_manifest.json`. The resolver accepts two formats.
+
+- A single file record has `filename`, `bytes` and `sha256` fields.
+- A `files` object maps each weight filename to a record with `bytes` and `sha256`. Include exactly the files referenced by `model.safetensors.index.json` for sharded weights.
+
+If verification fails, check the selected revision and the file named in the error. Restore the file from the intended release. Recomputing the expected hash from a suspect file defeats the check.
+
+## Rust API
+
+Define a [Spec](src/lib.rs) in the model project. Use the verified path to open the [native safetensors loader](../native/src/checkpoint.rs). This example uses only cached files.
+
+```rust
+use checkpoints::{Cache, Spec};
+use native::{Result, checkpoint::Weights};
+use std::path::Path;
+
+fn load_cached(spec: &Spec) -> Result<Weights> {
+    let cache = Cache::workspace(true)?;
+    let snapshot = cache.resolve(spec, Path::new(spec.id), None)?;
+    Weights::open(snapshot.path())
+}
+```
+
+Use `Cache::workspace(false)` to allow downloads. `Snapshot::identity()` gives the configuration digest and verified weight records. `Snapshot::require_weight` compares a required digest with the verified record without a second read of the weights.
+
+## Tests
+
+The tests use temporary files and synthetic metadata. They do not need a network connection or model weights.
+
+```sh
+cargo test --offline --locked -p checkpoints
+```
