@@ -1,4 +1,5 @@
 //! FP32 operators. Frame-major matrices keep channels contiguous for Accelerate.
+use crate::ComputeConfig;
 use native::{
     Result,
     checkpoint::{DType, Weight, Weights},
@@ -18,18 +19,26 @@ pub fn floats(w: &Weight) -> Cow<'_, [f32]> {
 }
 
 pub struct Dense {
+    pub compute: ComputeConfig,
     pub weight: Weight,
     bias: Vec<f32>,
 }
 impl Dense {
-    pub fn load(w: &Weights, name: &str, input: usize, output: usize) -> Result<Self> {
+    pub fn load(
+        compute: ComputeConfig,
+        w: &Weights,
+        name: &str,
+        input: usize,
+        output: usize,
+    ) -> Result<Self> {
         Ok(Self {
+            compute,
             weight: w.checked(&format!("{name}.weight"), &[output, input])?,
             bias: w.checked(&format!("{name}.bias"), &[output])?.values(),
         })
     }
     pub fn apply(&self, x: &Tensor) -> Tensor {
-        affine(x, &floats(&self.weight), &self.bias)
+        affine(self.compute, x, &floats(&self.weight), &self.bias)
     }
     pub fn adapted(&self, x: &Tensor, adapter: &Weights, name: &str, scale: f32) -> Result<Tensor> {
         let a = adapter.checked(&format!("adapter.{name}.lora_A.weight"), &[64, 1024])?;
@@ -51,14 +60,15 @@ impl Dense {
         for (delta, base) in merged.iter_mut().zip(floats(&self.weight).iter()) {
             *delta = *base + scale * *delta;
         }
-        Ok(affine(x, &merged, &self.bias))
+        Ok(affine(self.compute, x, &merged, &self.bias))
     }
 }
 
-pub fn affine(x: &Tensor, w: &[f32], bias: &[f32]) -> Tensor {
+pub fn affine(compute: ComputeConfig, x: &Tensor, w: &[f32], bias: &[f32]) -> Tensor {
     let n = w.len() / x.cols;
     let mut out = Tensor::zeros(x.rows, n);
     gemm(
+        compute,
         &x.data,
         w,
         &mut out.data,
@@ -116,12 +126,12 @@ pub fn gelu(x: &mut Tensor) {
 }
 
 /// SDPA for 64-wide heads. Tile the CPU path to bound memory on full songs.
-pub fn attend(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Tensor {
+pub fn attend(_compute: ComputeConfig, q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Tensor {
     #[cfg(feature = "metal")]
     let heads = q.cols / 64;
     let prefix = if causal { Some(k.rows - q.rows) } else { None };
     #[cfg(feature = "metal")]
-    if let Some(out) = native::tensor::gpu_attention(q, k, v, heads, heads, 64, prefix) {
+    if let Some(out) = native::tensor::gpu_attention(_compute, q, k, v, heads, heads, 64, prefix) {
         return out;
     }
     let mut out = Tensor::zeros(q.rows, q.cols);

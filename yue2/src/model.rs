@@ -1,6 +1,6 @@
 //! Checkpoint-compatible AR/NAR Mixture-of-Transformers and acoustic flow matching.
 use crate::{
-    Result,
+    Result, RuntimeConfig,
     checkpoint::{Weight, Weights},
     invalid, json,
     protocol::{self, CONTEXT},
@@ -118,10 +118,16 @@ impl Attention {
         self.v.vector_backend = 1;
         self.o.vector_backend = 1;
     }
-    fn qkv(&self, x: &Tensor, rotary: &Rotary, c: &Config) -> (Tensor, Tensor, Tensor) {
-        let mut q = self.q.apply(x);
-        let mut k = self.k.apply(x);
-        let v = self.v.apply(x);
+    fn qkv(
+        &self,
+        runtime: &RuntimeConfig,
+        x: &Tensor,
+        rotary: &Rotary,
+        c: &Config,
+    ) -> (Tensor, Tensor, Tensor) {
+        let mut q = self.q.apply(runtime, x);
+        let mut k = self.k.apply(runtime, x);
+        let v = self.v.apply(runtime, x);
         self.q_norm.heads(&mut q, c.head_dim);
         self.k_norm.heads(&mut k, c.head_dim);
         rotary.apply(&mut q);
@@ -203,14 +209,14 @@ impl Mlp {
         self.up.vector_backend = 1;
         self.down.vector_backend = 1;
     }
-    fn apply(&self, x: &Tensor) -> Tensor {
-        let mut gate = self.gate.apply(x);
-        let up = self.up.apply(x);
+    fn apply(&self, runtime: &RuntimeConfig, x: &Tensor) -> Tensor {
+        let mut gate = self.gate.apply(runtime, x);
+        let up = self.up.apply(runtime, x);
         silu_slice(&mut gate.data, true);
         for (g, u) in gate.data.iter_mut().zip(&up.data) {
             *g = round_bf16(*g * u);
         }
-        self.down.apply(&gate)
+        self.down.apply(runtime, &gate)
     }
 }
 struct Pathway {
@@ -279,6 +285,8 @@ pub struct Kv {
     pub value: Tensor,
 }
 pub struct Cache {
+    #[cfg(feature = "metal")]
+    metal: bool,
     id: usize,
     pub layers: Vec<Kv>,
     pub length: usize,
@@ -287,13 +295,17 @@ pub struct Cache {
 #[cfg(feature = "metal")]
 impl Drop for Cache {
     fn drop(&mut self) {
-        tensor::release_gpu_cache(self.id);
+        if self.metal {
+            tensor::release_gpu_cache(self.id);
+        }
     }
 }
 impl Cache {
     pub fn new(c: &Config, capacity: usize) -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         Self {
+            #[cfg(feature = "metal")]
+            metal: false,
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             layers: (0..c.num_hidden_layers)
                 .map(|_| Kv {
@@ -314,6 +326,7 @@ thread_local! {
 }
 /// Query tiles preserve the full visible key set, including grouped-query heads.
 fn attention(
+    _runtime: &RuntimeConfig,
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
@@ -324,6 +337,7 @@ fn attention(
     #[cfg(feature = "metal")]
     if let Some((cache, layer)) = _cache {
         if let Some(out) = tensor::gpu_cached_attention(
+            _runtime,
             q,
             k,
             v,
@@ -338,6 +352,7 @@ fn attention(
     }
     #[cfg(feature = "metal")]
     if let Some(out) = tensor::gpu_attention(
+        _runtime.compute,
         q,
         k,
         v,
@@ -400,6 +415,7 @@ fn attention(
     out.rounded()
 }
 pub struct Model {
+    runtime: RuntimeConfig,
     pub config: Config,
     embedding: Weight,
     latent_position: Weight,
@@ -416,11 +432,17 @@ impl Drop for Model {
     fn drop(&mut self) {
         tensor::clear_weight_cache();
         #[cfg(feature = "metal")]
-        tensor::release_gpu_model();
+        if self.runtime.compute.metal_enabled() {
+            tensor::release_gpu_model();
+        }
     }
 }
 impl Model {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_runtime(path, RuntimeConfig::default())
+    }
+    pub fn open_with_runtime(path: impl AsRef<Path>, runtime: RuntimeConfig) -> Result<Self> {
+        let runtime = runtime.resolve()?;
         let path = path.as_ref();
         let c = Config::read(path.join("config.json"))?;
         let w = Weights::open(path)?;
@@ -432,6 +454,7 @@ impl Model {
         };
         lm_head.vector_backend = 2;
         Ok(Self {
+            runtime,
             latent_position: w
                 .checked("latent_pos_embed.pe", &[c.max_latent_frames, c.hidden_size])?,
             layers: (0..c.num_hidden_layers)
@@ -469,7 +492,9 @@ impl Model {
     }
     pub fn forward(&self, ids: &[usize], cache: &mut Cache) -> Result<Tensor> {
         let x = self.hidden(ids, cache)?;
-        Ok(self.lm_head.apply(&x.slice(x.rows - 1, x.rows)))
+        Ok(self
+            .lm_head
+            .apply(&self.runtime, &x.slice(x.rows - 1, x.rows)))
     }
     pub fn forward_phase(
         &self,
@@ -500,8 +525,8 @@ impl Model {
                 protocol::MUSIC_END,
             ),
         };
-        let values = self.lm_head.apply_range(x, start, end);
-        let stop_value = self.lm_head.apply_range(x, stop, stop + 1);
+        let values = self.lm_head.apply_range(&self.runtime, x, start, end);
+        let stop_value = self.lm_head.apply_range(&self.runtime, x, stop, stop + 1);
         let mut full = Tensor::zeros(x.rows, self.config.vocab_size);
         full.data.fill(f32::NEG_INFINITY);
         for r in 0..x.rows {
@@ -536,7 +561,11 @@ impl Model {
         let mut x = self.embed(ids)?;
         let rotary = Rotary::new(cache.length, ids.len(), &self.config);
         #[cfg(feature = "metal")]
-        if ids.len() == 1 {
+        if self.runtime.compute.metal_attention() {
+            cache.metal = true;
+        }
+        #[cfg(feature = "metal")]
+        if ids.len() == 1 && cache.metal {
             let layers: Option<Vec<_>> = self
                 .layers
                 .iter()
@@ -546,6 +575,7 @@ impl Model {
             if let Some(layers) = layers {
                 let c = &self.config;
                 if let Some((hidden, shadow)) = tensor::gpu_ar_stack(
+                    &self.runtime,
                     &x,
                     &layers,
                     c.num_attention_heads,
@@ -576,12 +606,16 @@ impl Model {
         }
         for (index, (layer, kv)) in self.layers.iter().zip(&mut cache.layers).enumerate() {
             let p = &layer.ar;
-            let (q, k, v) = p
-                .attention
-                .qkv(&p.input_norm.apply(&x), &rotary, &self.config);
+            let (q, k, v) = p.attention.qkv(
+                &self.runtime,
+                &p.input_norm.apply(&x),
+                &rotary,
+                &self.config,
+            );
             kv.key.append(&k);
             kv.value.append(&v);
             let h = attention(
+                &self.runtime,
                 &q,
                 &kv.key,
                 &kv.value,
@@ -589,8 +623,8 @@ impl Model {
                 Some(cache.length),
                 Some((cache.id, index)),
             );
-            x.add(&p.attention.o.apply(&h), true);
-            x.add(&p.mlp.apply(&p.mlp_norm.apply(&x)), true);
+            x.add(&p.attention.o.apply(&self.runtime, &h), true);
+            x.add(&p.mlp.apply(&self.runtime, &p.mlp_norm.apply(&x)), true);
         }
         cache.length += ids.len();
         Ok(self.final_norm.apply(&x))
@@ -612,7 +646,7 @@ impl Model {
                 last = Some(x.slice(x.rows - 1, x.rows));
             }
         }
-        Ok((cache, last.map(|x| self.lm_head.apply(&x))))
+        Ok((cache, last.map(|x| self.lm_head.apply(&self.runtime, &x))))
     }
     fn velocity(
         &self,
@@ -627,7 +661,7 @@ impl Model {
         let n = state.rows + 2;
         let mut padded = Tensor::zeros(n, c.latent_dim);
         padded.data[c.latent_dim..(state.rows + 1) * c.latent_dim].copy_from_slice(&state.data);
-        let mut x = self.vae2llm.apply(&padded);
+        let mut x = self.vae2llm.apply(&self.runtime, &padded);
         let raw = round_bf16(raw_t as f32);
         let sig = round_bf16(1.0 / (1.0 + (-raw).exp()));
         let top = round_bf16(c.timestep_shift * sig);
@@ -639,11 +673,11 @@ impl Model {
             sinus.data[i] = round_bf16((t * f).cos());
             sinus.data[128 + i] = round_bf16((t * f).sin());
         }
-        let mut time = self.time_in.apply(&sinus);
+        let mut time = self.time_in.apply(&self.runtime, &sinus);
         for v in &mut time.data {
             *v = round_bf16(silu(*v));
         }
-        let time = self.time_out.apply(&time);
+        let time = self.time_out.apply(&self.runtime, &time);
         for (r, row) in x.data.chunks_exact_mut(c.hidden_size).enumerate() {
             let pe = position.row(r.min(position.rows - 1));
             for ((v, &t), &p) in row.iter_mut().zip(&time.data).zip(pe) {
@@ -656,6 +690,8 @@ impl Model {
             cache.length
         };
         #[cfg(feature = "metal")]
+        if self.runtime.compute.metal_attention()
+            && self.runtime.nar == crate::runtime::NarMode::Auto
         {
             let gpu_layers: Option<Vec<_>> = self
                 .layers
@@ -665,6 +701,7 @@ impl Model {
                 .collect();
             if let Some(layers) = gpu_layers {
                 if let Some(hidden) = tensor::gpu_stack(
+                    &self.runtime,
                     &x,
                     &layers,
                     c.num_attention_heads,
@@ -677,25 +714,28 @@ impl Model {
                     &rotary.cos,
                     &rotary.sin,
                 ) {
-                    return self
-                        .llm2vae
-                        .apply(&self.final_norm.apply(&hidden).slice(1, n - 1));
+                    return self.llm2vae.apply(
+                        &self.runtime,
+                        &self.final_norm.apply(&hidden).slice(1, n - 1),
+                    );
                 }
             }
         }
         for (layer, kv) in self.layers.iter().zip(&cache.layers) {
             let p = &layer.nar;
-            let (q, k, v) = p.attention.qkv(&p.input_norm.apply(&x), rotary, c);
+            let (q, k, v) = p
+                .attention
+                .qkv(&self.runtime, &p.input_norm.apply(&x), rotary, c);
             let mut key = kv.key.slice(0, visible);
             let mut value = kv.value.slice(0, visible);
             key.append(&k);
             value.append(&v);
-            let h = attention(&q, &key, &value, c, None, None);
-            x.add(&p.attention.o.apply(&h), true);
-            x.add(&p.mlp.apply(&p.mlp_norm.apply(&x)), true);
+            let h = attention(&self.runtime, &q, &key, &value, c, None, None);
+            x.add(&p.attention.o.apply(&self.runtime, &h), true);
+            x.add(&p.mlp.apply(&self.runtime, &p.mlp_norm.apply(&x)), true);
         }
         self.llm2vae
-            .apply(&self.final_norm.apply(&x).slice(1, n - 1))
+            .apply(&self.runtime, &self.final_norm.apply(&x).slice(1, n - 1))
     }
     pub fn synthesize(
         &self,
@@ -748,7 +788,9 @@ impl Model {
         }
         tensor::clear_weight_cache();
         #[cfg(feature = "metal")]
-        tensor::clear_gpu_weight_cache();
+        if self.runtime.compute.metal_enabled() {
+            tensor::clear_gpu_weight_cache();
+        }
         let dt = 1. / steps as f32;
         for (chunk_index, start) in (0..codec.len()).step_by(size).enumerate() {
             let end = (start + size).min(codec.len());
@@ -770,7 +812,9 @@ impl Model {
                 ids.push(protocol::MUSIC_END);
                 let (cache, _) = self.prefill(&ids, ids.len(), false)?;
                 #[cfg(feature = "metal")]
-                tensor::clear_gpu_weight_cache();
+                if self.runtime.compute.metal_enabled() {
+                    tensor::clear_gpu_weight_cache();
+                }
                 cache
             };
             let mut state = noise.slice(start, end).rounded();

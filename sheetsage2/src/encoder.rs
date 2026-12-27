@@ -26,6 +26,7 @@ unsafe extern "C" {
 }
 
 pub struct Encoder {
+    pub compute: crate::ComputeConfig,
     pub base: Weights,
     pub scale: Option<f32>,
 }
@@ -77,6 +78,7 @@ impl Encoder {
                 }
             }
             gemm(
+                self.compute,
                 &power.data,
                 &bank,
                 &mut mel.data[start * 128..],
@@ -159,14 +161,14 @@ impl Encoder {
                     .values();
                 x.cols *= 2;
                 x.rows /= 2;
-                x = affine(&x, &packed, &b);
+                x = affine(self.compute, &x, &packed, &b);
             }
             for layer in 0..depth {
                 let path = format!("{p}.convnext_layers.{layer}");
                 let mut y = self.depthwise(&x, &format!("{path}.depthwise_block.1"), 7, true)?;
                 let path = format!("{path}.pointwise_block");
                 Norm::load(w, &format!("{path}.0"), c, 1e-6)?.apply(&mut y);
-                y = Dense::load(w, &format!("{path}.1"), c, 4 * c)?.apply(&y);
+                y = Dense::load(self.compute, w, &format!("{path}.1"), c, 4 * c)?.apply(&y);
                 gelu(&mut y);
                 let scale = w
                     .checked(&format!("{path}.3.weight"), &[1, 1, 4 * c])?
@@ -176,7 +178,7 @@ impl Encoder {
                     .values();
                 response_norm(&mut y, &scale, &bias);
                 x.add(
-                    &Dense::load(w, &format!("{path}.4"), 4 * c, c)?.apply(&y),
+                    &Dense::load(self.compute, w, &format!("{path}.4"), 4 * c, c)?.apply(&y),
                     false,
                 );
             }
@@ -187,9 +189,9 @@ impl Encoder {
     fn ffn(&self, x: &mut Tensor, p: &str) -> Result<()> {
         let mut y = x.clone();
         Norm::load(&self.base, &format!("{p}_layer_norm"), 1024, 1e-5)?.apply(&mut y);
-        y = Dense::load(&self.base, &format!("{p}.w_1"), 1024, 4096)?.apply(&y);
+        y = Dense::load(self.compute, &self.base, &format!("{p}.w_1"), 1024, 4096)?.apply(&y);
         gelu(&mut y);
-        y = Dense::load(&self.base, &format!("{p}.w_2"), 4096, 1024)?.apply(&y);
+        y = Dense::load(self.compute, &self.base, &format!("{p}.w_2"), 4096, 1024)?.apply(&y);
         accumulate(x, &y, 0.5);
         Ok(())
     }
@@ -199,7 +201,7 @@ impl Encoder {
         Norm::load(&self.base, &format!("{p}.attn_layer_norm"), 1024, 1e-5)?.apply(&mut y);
         let project = |name: &str, z: &Tensor| {
             let path = format!("{p}.attn.{name}_proj");
-            let dense = Dense::load(&self.base, &path, 1024, 1024)?;
+            let dense = Dense::load(self.compute, &self.base, &path, 1024, 1024)?;
             match self.scale {
                 Some(scale) => dense.adapted(z, adapter, &path, scale),
                 None => Ok(dense.apply(z)),
@@ -209,7 +211,10 @@ impl Encoder {
         let mut k = project("key", &y)?;
         let v = project("value", &y)?;
         rotary(&mut q, &mut k);
-        x.add(&project("out", &attend(&q, &k, &v, false))?, false);
+        x.add(
+            &project("out", &attend(self.compute, &q, &k, &v, false))?,
+            false,
+        );
         Ok(())
     }
 
@@ -219,7 +224,7 @@ impl Encoder {
         Norm::load(w, &format!("{p}.layer_norm"), 1024, 1e-5)?.apply(&mut y);
         let path = format!("{p}.conv_block");
         let a = w.checked(&format!("{path}.1.weight"), &[2048, 1024, 1])?;
-        let z = affine(&y, &floats(&a), &[]);
+        let z = affine(self.compute, &y, &floats(&a), &[]);
         let mut gate = [0.; 1024];
         for (row, z) in y
             .data
@@ -241,7 +246,7 @@ impl Encoder {
         Norm::load(w, &format!("{path}.4.1"), 1024, 1e-5)?.apply(&mut y);
         gelu(&mut y);
         let b = w.checked(&format!("{path}.6.weight"), &[1024, 1024, 1])?;
-        x.add(&affine(&y, &floats(&b), &[]), false);
+        x.add(&affine(self.compute, &y, &floats(&b), &[]), false);
         Ok(())
     }
 
@@ -267,7 +272,8 @@ impl Encoder {
             capture.layer(&x);
             accumulate(&mut mixed, &x, weight);
         }
-        let memory = Dense::load(adapter, "encoder_projection", 1024, 512)?.apply(&mixed);
+        let memory =
+            Dense::load(self.compute, adapter, "encoder_projection", 1024, 512)?.apply(&mixed);
         if !memory.finite() {
             return Err(invalid("Non-finite encoder output"));
         }

@@ -1,6 +1,6 @@
 //! Staged score planning → semantic tokens → acoustic latents → stereo audio.
 use crate::{
-    Result, audio, invalid,
+    Result, RuntimeConfig, audio, invalid,
     json::{self, Value},
     model::{Cache, Model},
     protocol::{self, Cot, GenerationConfig, Sampling, SongRequest},
@@ -187,12 +187,12 @@ impl SongResult {
         )
     }
 }
-fn timing(g: &Generated) -> Value {
+fn timing(g: &Generated, runtime: &RuntimeConfig) -> Value {
     json::object([
         ("seconds", g.seconds.into()),
         ("prefill_seconds", g.prefill_seconds.into()),
         ("content_tokens", g.tokens.len().into()),
-        ("execution", crate::tensor::backend_name().into()),
+        ("execution", runtime.compute.backend_name().into()),
     ])
 }
 pub(crate) fn verify_weights(path: &Path) -> Result<Value> {
@@ -239,6 +239,7 @@ pub(crate) fn verify_weights(path: &Path) -> Result<Value> {
     ]))
 }
 pub struct Pipeline {
+    runtime: RuntimeConfig,
     pub generation_config: GenerationConfig,
     pub vae_core_frames: usize,
     model_path: PathBuf,
@@ -273,6 +274,16 @@ impl Pipeline {
         revision: Option<&str>,
         vae_revision: Option<&str>,
     ) -> Result<Self> {
+        Self::with_runtime(model, vae, revision, vae_revision, RuntimeConfig::default())
+    }
+    pub fn with_runtime(
+        model: impl AsRef<Path>,
+        vae: impl AsRef<Path>,
+        revision: Option<&str>,
+        vae_revision: Option<&str>,
+        runtime: RuntimeConfig,
+    ) -> Result<Self> {
+        let runtime = runtime.resolve()?;
         let model_path = crate::checkpoint::resolve_model(model.as_ref(), revision)?;
         let vae_path = crate::checkpoint::resolve_model(vae.as_ref(), vae_revision)?;
         eprintln!("Verifying checkpoints");
@@ -287,8 +298,9 @@ impl Pipeline {
             GenerationConfig::default()
         };
         let tokenizer = Tokenizer::open(model_path.join("qwen.tiktoken"))?;
-        eprintln!("Matrix backend: {}", crate::tensor::backend_name());
+        eprintln!("Matrix backend: {}", runtime.compute.backend_name());
         Ok(Self {
+            runtime,
             model_path,
             vae_path,
             tokenizer,
@@ -302,7 +314,7 @@ impl Pipeline {
     fn model(&mut self) -> Result<&Model> {
         if self.model.is_none() {
             eprintln!("Loading YuE2 transformer");
-            self.model = Some(Model::open(&self.model_path)?);
+            self.model = Some(Model::open_with_runtime(&self.model_path, self.runtime)?);
         }
         Ok(self.model.as_ref().unwrap())
     }
@@ -347,7 +359,7 @@ impl Pipeline {
             1.,
             false,
         )?;
-        let time = timing(&generated);
+        let time = timing(&generated, &self.runtime);
         let abc = self.tokenizer.decode(&generated.tokens);
         Ok(SymbolicPlan {
             prefix: protocol::prefix(&request, &self.tokenizer, Some(&generated.tokens))?,
@@ -396,7 +408,7 @@ impl Pipeline {
             scale,
             plan.request.cot == Cot::Off,
         )?;
-        let time = timing(&generated);
+        let time = timing(&generated, &self.runtime);
         Ok((
             SemanticResult {
                 plan,
@@ -432,7 +444,7 @@ impl Pipeline {
     pub fn decode(&mut self, latents: &Tensor, full: bool) -> Result<Tensor> {
         if self.vae.is_none() {
             eprintln!("Loading stereo VAE");
-            self.vae = Some(Vae::open(&self.vae_path, true)?);
+            self.vae = Some(Vae::open_with_runtime(&self.vae_path, true, self.runtime)?);
             eprintln!("VAE decoder: {}", self.vae.as_ref().unwrap().backend_name());
         }
         let vae = self.vae.as_ref().unwrap();
@@ -480,7 +492,7 @@ impl Pipeline {
             ("generation", self.generation_config.json()),
             ("cot", cot.name().into()),
             ("cfg_scale", (scale as f64).into()),
-            ("backend", crate::tensor::backend_name().into()),
+            ("backend", self.runtime.compute.backend_name().into()),
             ("model_dtype", "bfloat16".into()),
             ("vae_dtype", "float32".into()),
             (

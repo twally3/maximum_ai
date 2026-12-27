@@ -1,9 +1,10 @@
 #[cfg(feature = "covers")]
 use crate::pipeline::ArtifactDirectory;
 use crate::{
-    Result, audio, invalid, json,
+    Result, RuntimeConfig, audio, invalid, json,
     pipeline::{Pipeline, SymbolicPlan},
     protocol::{Cot, SongRequest},
+    runtime::NarMode,
 };
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -20,6 +21,39 @@ const COVER_HELP: &str = "";
 const TRANSCRIPTION_OPTIONS: &[&str] =
     &["--sheetsage-model", "--sheetsage-revision", "--mert-model"];
 
+fn runtime_config(flags: &BTreeMap<String, String>) -> Result<RuntimeConfig> {
+    let mut runtime = RuntimeConfig::default();
+    if let Some(value) = flags.get("--backend") {
+        runtime.compute.backend = value.parse()?;
+    }
+    if let Some(value) = flags.get("--attention") {
+        runtime.compute.attention = value.parse()?;
+    }
+    if let Some(value) = flags.get("--ar") {
+        runtime.ar = value.parse()?;
+    }
+    if let Some(value) = flags.get("--nar") {
+        runtime.nar = match value.as_str() {
+            "auto" => NarMode::Auto,
+            "eager" => NarMode::Eager,
+            _ => return Err(invalid("--nar must be auto or eager")),
+        };
+    }
+    let size = |flag: &str| {
+        flags
+            .get(flag)
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| invalid(format!("{flag} must be a non-negative integer in MiB")))
+            })
+            .transpose()
+    };
+    runtime.cpu_cache_mib = size("--cpu-cache-mib")?;
+    runtime.gpu_cache_mib = size("--gpu-cache-mib")?;
+    runtime.resolve()
+}
+
 pub fn run(default_command: &str) -> Result<i32> {
     let mut args = std::env::args().skip(1).peekable();
     let command = if args.peek().is_some_and(|s| !s.starts_with('-')) {
@@ -35,6 +69,12 @@ pub fn run(default_command: &str) -> Result<i32> {
 
 Usage: yue2 [generate|plan|decode] --output PATH [OPTIONS]
 
+  --backend auto|cpu|metal   Select the compute backend (default auto)
+  --attention auto|cpu|tiled Select the attention path (default auto)
+  --ar auto|cpu|metal     Single-token decoding backend (default auto)
+  --nar auto|eager        Acoustic layer execution (default auto)
+  --cpu-cache-mib N       CPU weight cache budget in MiB (0 disables)
+  --gpu-cache-mib N       GPU weight cache budget in MiB (0 disables)
   --request FILE          JSON song request (default yue2/examples/song.json)
   --abc-file FILE         External ABC score
 {COVER_HELP}  --cot full|melody|off    Symbolic planning mode
@@ -58,6 +98,12 @@ Run cargo run --release --example generate -- --output outputs/create"
                 return Err(invalid(format!("{arg} requires the 'covers' feature")));
             }
         } else if ![
+            "--backend",
+            "--attention",
+            "--ar",
+            "--nar",
+            "--cpu-cache-mib",
+            "--gpu-cache-mib",
             "--output",
             "--request",
             "--abc-file",
@@ -79,11 +125,13 @@ Run cargo run --release --example generate -- --output outputs/create"
         }
         let value = args
             .next()
+            .filter(|value| !value.starts_with("--"))
             .ok_or_else(|| invalid(format!("Missing value for {arg}")))?;
         if flags.insert(arg, value).is_some() {
             return Err(invalid("Duplicate command-line option"));
         }
     }
+    let runtime = runtime_config(&flags)?;
     #[cfg(feature = "covers")]
     let cover = flags.get("--cover-audio");
     #[cfg(feature = "covers")]
@@ -136,8 +184,8 @@ Run cargo run --release --example generate -- --output outputs/create"
             flags.get("--vae-revision").map(String::as_str),
         )?;
         crate::pipeline::verify_weights(&vae_path)?;
-        eprintln!("Matrix backend: {}", crate::tensor::backend_name());
-        let decoder = crate::vae::Vae::open(vae_path, true)?;
+        eprintln!("Matrix backend: {}", runtime.compute.backend_name());
+        let decoder = crate::vae::Vae::open_with_runtime(vae_path, true, runtime)?;
         let mut audio = decoder.decode_tiled(&audio::load_tensor(latent)?, core_frames, 16)?;
         for v in &mut audio.data {
             *v = v.clamp(-1., 1.);
@@ -181,7 +229,10 @@ Run cargo run --release --example generate -- --output outputs/create"
         if request.cot == Cot::Off {
             return Err(invalid("--cover-audio requires cot=melody or full"));
         }
-        let mut model = sheetsage2::ModelOptions::default();
+        let mut model = sheetsage2::ModelOptions {
+            compute: runtime.compute,
+            ..Default::default()
+        };
         if let Some(id) = flags.get("--sheetsage-model") {
             model.model = id.into();
         }
@@ -205,11 +256,12 @@ Run cargo run --release --example generate -- --output outputs/create"
     } else {
         None
     };
-    let mut pipe = Pipeline::from_pretrained_revision(
+    let mut pipe = Pipeline::with_runtime(
         model,
         vae,
         flags.get("--revision").map(String::as_str),
         flags.get("--vae-revision").map(String::as_str),
+        runtime,
     )?;
     if let Some(config) = generation_config {
         pipe.generation_config = config;
@@ -269,5 +321,36 @@ Run cargo run --release --example generate -- --output outputs/create"
             Ok(i32::from(song.truncated()))
         }
         _ => Err(invalid("Command must be generate, plan or decode")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{Attention, Backend};
+
+    #[test]
+    fn runtime_defaults_and_overrides() -> Result<()> {
+        assert_eq!(
+            runtime_config(&BTreeMap::new())?,
+            RuntimeConfig::default().resolve()?
+        );
+        let flags = [
+            ("--backend", "cpu"),
+            ("--attention", "cpu"),
+            ("--ar", "cpu"),
+            ("--nar", "eager"),
+            ("--cpu-cache-mib", "0"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .into();
+        let runtime = runtime_config(&flags)?;
+        assert_eq!(runtime.compute.backend, Backend::Cpu);
+        assert_eq!(runtime.compute.attention, Attention::Cpu);
+        assert_eq!(runtime.ar, Backend::Cpu);
+        assert_eq!(runtime.nar, NarMode::Eager);
+        assert_eq!(runtime.cpu_cache_mib, Some(0));
+        assert_eq!(runtime.gpu_cache_mib, None);
+        Ok(())
     }
 }

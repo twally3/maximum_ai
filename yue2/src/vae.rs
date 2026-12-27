@@ -1,6 +1,6 @@
 //! FP32 Oobleck VAE: weight normalization, SnakeBeta, and exact-core tiled decode.
 use crate::{
-    Result,
+    Result, RuntimeConfig,
     checkpoint::{DType, Weights},
     invalid,
     json::{self, Value},
@@ -169,10 +169,10 @@ impl Conv {
             (low * s - p, high * s - p + d * (k - 1))
         }
     }
-    fn apply(&self, x: &Tensor) -> Tensor {
+    fn apply(&self, runtime: &RuntimeConfig, x: &Tensor) -> Tensor {
         assert_eq!(x.cols, self.input);
         if self.transpose {
-            return self.transposed(x);
+            return self.transposed(runtime, x);
         }
         let length = self.length(x.rows);
         let cols = self.input * self.kernel;
@@ -195,6 +195,7 @@ impl Conv {
                 }
             }
             tensor::cached_linear_f32(
+                runtime,
                 &patch,
                 &self.weight,
                 &mut y.data[start * self.output..],
@@ -211,7 +212,7 @@ impl Conv {
         }
         y
     }
-    fn transposed(&self, x: &Tensor) -> Tensor {
+    fn transposed(&self, runtime: &RuntimeConfig, x: &Tensor) -> Tensor {
         assert_eq!(self.dilation, 1);
         let length = self.length(x.rows);
         let mut y = Tensor::zeros(length, self.output);
@@ -243,6 +244,7 @@ impl Conv {
                 }
                 result.resize(count * self.output, 0.);
                 tensor::cached_linear_f32(
+                    runtime,
                     &patch,
                     &packed.weight,
                     &mut result,
@@ -383,21 +385,21 @@ impl Op {
         nodes.push(node);
         (nodes.len(), shape.0, shape.1)
     }
-    fn apply(&self, mut x: Tensor) -> Tensor {
+    fn apply(&self, runtime: &RuntimeConfig, mut x: Tensor) -> Tensor {
         match self {
-            Self::Conv(c) => c.apply(&x),
+            Self::Conv(c) => c.apply(runtime, &x),
             Self::Activation(a) => {
                 a.apply(&mut x);
                 x
             }
             Self::Sequence(s) => {
                 for child in s {
-                    x = child.apply(x);
+                    x = child.apply(runtime, x);
                 }
                 x
             }
             Self::Residual(child) => {
-                let mut h = child.apply(x.clone());
+                let mut h = child.apply(runtime, x.clone());
                 h.add(&x, false);
                 h
             }
@@ -617,6 +619,7 @@ fn network(w: &Weights, name: &str, v: &Value, decoder: bool) -> Result<Op> {
     Ok(Op::Sequence(ops))
 }
 pub struct Vae {
+    runtime: RuntimeConfig,
     decoder: Op,
     encoder: Option<Op>,
     #[cfg(feature = "metal")]
@@ -631,18 +634,28 @@ pub struct Vae {
 #[cfg(feature = "metal")]
 impl Drop for Vae {
     fn drop(&mut self) {
-        tensor::clear_gpu_weight_cache();
+        if self.runtime.compute.metal_enabled() {
+            tensor::clear_gpu_weight_cache();
+        }
     }
 }
 impl Vae {
     pub fn backend_name(&self) -> &'static str {
         #[cfg(feature = "metal")]
-        if tensor::metal_available() {
+        if self.runtime.compute.metal_enabled() {
             return "Metal MPSGraph FP32";
         }
         "eager FP32 convolution"
     }
     pub fn open(path: impl AsRef<Path>, decoder_only: bool) -> Result<Self> {
+        Self::open_with_runtime(path, decoder_only, RuntimeConfig::default())
+    }
+    pub fn open_with_runtime(
+        path: impl AsRef<Path>,
+        decoder_only: bool,
+        runtime: RuntimeConfig,
+    ) -> Result<Self> {
+        let runtime = runtime.resolve()?;
         let path = path.as_ref();
         let v = json::read(path.join("config.json"))?;
         if v.text_or("model_type", "yue2_vae")? != "yue2_vae" {
@@ -662,6 +675,7 @@ impl Vae {
             return Err(invalid("VAE configuration mismatch"));
         }
         Ok(Self {
+            runtime,
             decoder: network(&w, "decoder", decoder_config, true)?,
             #[cfg(feature = "metal")]
             graphs: Mutex::new(Vec::new()),
@@ -699,9 +713,9 @@ impl Vae {
     pub fn decode(&self, z: &Tensor) -> Result<Tensor> {
         self.validate_latent(z)?;
         #[cfg(not(feature = "metal"))]
-        let out = self.decoder.apply(z.clone());
+        let out = self.decoder.apply(&self.runtime, z.clone());
         #[cfg(feature = "metal")]
-        let out = if tensor::metal_available() {
+        let out = if self.runtime.compute.metal_enabled() {
             let mut graphs = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
             if !graphs.iter().any(|(frames, _)| *frames == z.rows) {
                 let mut nodes = Vec::new();
@@ -733,7 +747,7 @@ impl Vae {
             }
             out
         } else {
-            self.decoder.apply(z.clone())
+            self.decoder.apply(&self.runtime, z.clone())
         };
         if !out.finite() {
             return Err(invalid("VAE produced nonfinite audio"));
@@ -787,7 +801,7 @@ impl Vae {
                 "Expected finite stereo audio with at least one latent frame",
             ));
         }
-        let pre = encoder.apply(audio.clone());
+        let pre = encoder.apply(&self.runtime, audio.clone());
         if pre.cols != 2 * self.latent_dim {
             return Err(invalid("VAE posterior dimension mismatch"));
         }

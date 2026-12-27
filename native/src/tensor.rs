@@ -1,5 +1,5 @@
 //! Shared FP32 matrix operations and tiled attention on Apple Metal and Accelerate.
-use crate::{Result, invalid};
+use crate::{Result, invalid, runtime::ComputeConfig};
 use std::cell::RefCell;
 #[cfg(feature = "metal")]
 use std::{
@@ -75,10 +75,7 @@ pub fn metal_available() -> bool {
 #[cfg(feature = "metal")]
 pub fn metal_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        std::env::var("YUE2_BACKEND").as_deref() != Ok("cpu")
-            && unsafe { maximum_metal_available() != 0 }
-    })
+    *AVAILABLE.get_or_init(|| unsafe { maximum_metal_available() != 0 })
 }
 pub fn backend_name() -> String {
     #[cfg(feature = "metal")]
@@ -90,6 +87,7 @@ pub fn backend_name() -> String {
 }
 #[cfg(feature = "metal")]
 pub fn gpu_attention(
+    compute: ComputeConfig,
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
@@ -98,8 +96,7 @@ pub fn gpu_attention(
     dim: usize,
     causal: Option<usize>,
 ) -> Option<Tensor> {
-    if q.rows < 64 || !metal_available() || std::env::var("YUE2_ATTENTION").as_deref() == Ok("cpu")
-    {
+    if q.rows < 64 || !compute.metal_attention() {
         return None;
     }
     assert!(heads > 0 && kv > 0 && heads.is_multiple_of(kv));
@@ -301,21 +298,6 @@ pub fn softmax_row(row: &mut [f32], scratch: &mut [f32], visible: usize, scale: 
         vDSP_vsdiv(scratch.as_ptr(), 1, &sum, p, 1, visible);
     }
 }
-pub fn gemm(
-    a: &[f32],
-    b: &[f32],
-    c: &mut [f32],
-    m: usize,
-    n: usize,
-    k: usize,
-    transpose_b: bool,
-    lda: usize,
-    ldb: usize,
-    ldc: usize,
-    beta: f32,
-) {
-    gemm_impl(a, b, c, m, n, k, transpose_b, lda, ldb, ldc, beta, true);
-}
 pub fn gemm_cpu(
     a: &[f32],
     b: &[f32],
@@ -329,9 +311,23 @@ pub fn gemm_cpu(
     ldc: usize,
     beta: f32,
 ) {
-    gemm_impl(a, b, c, m, n, k, transpose_b, lda, ldb, ldc, beta, false);
+    gemm(
+        ComputeConfig::CPU,
+        a,
+        b,
+        c,
+        m,
+        n,
+        k,
+        transpose_b,
+        lda,
+        ldb,
+        ldc,
+        beta,
+    );
 }
-fn gemm_impl(
+pub fn gemm(
+    _compute: ComputeConfig,
     a: &[f32],
     b: &[f32],
     c: &mut [f32],
@@ -343,7 +339,6 @@ fn gemm_impl(
     ldb: usize,
     ldc: usize,
     beta: f32,
-    _use_metal: bool,
 ) {
     if m == 0 || n == 0 {
         return;
@@ -363,11 +358,7 @@ fn gemm_impl(
     );
     assert!(c.len() >= (m - 1) * ldc + n);
     #[cfg(feature = "metal")]
-    if _use_metal
-        && m >= 32
-        && m.saturating_mul(n).saturating_mul(k) >= 32_000_000
-        && metal_available()
-    {
+    if m >= 32 && m.saturating_mul(n).saturating_mul(k) >= 32_000_000 && _compute.metal_enabled() {
         let ok = unsafe {
             maximum_metal_gemm(
                 a.as_ptr(),

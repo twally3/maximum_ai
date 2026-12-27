@@ -33,6 +33,39 @@ YuE2 also enables `covers` by default. This adds SheetSage2 for direct audio tra
 
 Use `cargo build --release -p sheetsage2 --no-default-features` for standalone CPU transcription. Use `-p` to build a single project. A workspace build selects SheetSage2 independently of YuE2's `covers` feature.
 
+## Runtime settings
+
+Cargo features select which backends are built. Use CLI flags or Rust options to select how each model runs. The old environment variables have no effect. Both CLIs default to automatic selection. For a direct audio cover, the backend and attention settings apply to both stages.
+
+| Option | Effect |
+| --- | --- |
+| `--backend auto\|cpu\|metal` | Use Metal when available, force Accelerate, or require a compatible Metal device. Individual operations can still fall back to Accelerate. |
+| `--attention auto\|cpu\|tiled` | Use the model default, run attention on CPU, or use tiled Metal attention for eligible operations. |
+| `--ar auto\|cpu\|metal` | Select the YuE2 single-token decoding backend. |
+| `--nar auto\|eager` | Select automatic execution or evaluate YuE2 acoustic layers individually. Eager layers can still use Metal operations. |
+| `--cpu-cache-mib N` | Limit the YuE2 CPU weight cache in MiB. |
+| `--gpu-cache-mib N` | Limit each YuE2 GPU weight cache in MiB. |
+
+Omit cache limits for automatic sizing. Zero disables the corresponding weight cache. Memory limits still apply. An explicit Metal request requires a build with the `metal` feature and a compatible device.
+
+```sh
+cargo run --release -p sheetsage2 -- source.wav --backend cpu --output outputs/score
+cargo run --release -p yue2 -- generate --ar cpu --gpu-cache-mib 2048 --output outputs/song
+```
+
+Rust callers can set [ComputeConfig](native/src/runtime.rs) on `sheetsage2::ModelOptions` and [RuntimeConfig](yue2/src/runtime.rs) on a YuE2 pipeline. Each instance keeps its own settings. YuE2 shares weight storage and applies the active model's limits on access. The generation JSON controls sampling and acoustic steps separately.
+
+```rust
+use yue2::{RuntimeConfig, pipeline::Pipeline, runtime::Backend};
+
+let runtime = RuntimeConfig {
+    ar: Backend::Cpu,
+    gpu_cache_mib: Some(2048),
+    ..Default::default()
+};
+let pipeline = Pipeline::with_runtime("m-a-p/YuE2-3B", "m-a-p/YuE2-Vae", None, None, runtime)?;
+```
+
 ## Cover a recording
 
 The [reference cover workflow](https://github.com/multimodal-art-projection/YuE/blob/main/docs/covers.md) passes editable ABC between the models. Start by transcribing a recording you have permission to use.
@@ -70,7 +103,7 @@ cargo run --release -p sheetsage2 -- source.flac --output outputs/transcription 
 
 Without overrides the loader resolves [SheetSage2 at fc5537d](https://huggingface.co/m-a-p/SheetSage2/tree/fc5537d158e6045d5f45b3410c831fce638ca4c1) and its pinned [MERT-v2-FullSong parent](https://huggingface.co/m-a-p/MERT-v2-FullSong/tree/ef3b0e441d17b9f6ecd3b031d8d6d2d8f25fc683) on first use. Allow about 2.8 GB for these weights. The loader verifies the default adapter and checks the parent against the adapter configuration. A local merged v1 model can be supplied with `--model` alone. Checkpoint licenses apply separately.
 
-The model uses the checkpoint’s mel filter bank and normalization, ConvNeXt subsampling, 24 rotary Conformer layers with FP32 LoRA updates, learned layer mixing and a six-layer BART decoder with key/value caches and constrained greedy decoding. The default 300-second window includes silence padding even for short clips. Long inputs reuse a prefix of accepted events, with 200 seconds of overlap and 100 seconds of lookahead. `--preset paper` selects the paper window and stopping policy. Both presets use Core Audio and FP32. File resampling and floating-point arithmetic can differ from the Python implementation. Set `YUE2_BACKEND=cpu` for Accelerate-only execution.
+The model uses the checkpoint’s mel filter bank and normalization, ConvNeXt subsampling, 24 rotary Conformer layers with FP32 LoRA updates, learned layer mixing and a six-layer BART decoder with key/value caches and constrained greedy decoding. The default 300-second window includes silence padding even for short clips. Long inputs reuse a prefix of accepted events, with 200 seconds of overlap and 100 seconds of lookahead. `--preset paper` selects the paper window and stopping policy. Both presets use Core Audio and FP32. File resampling and floating-point arithmetic can differ from the Python implementation. Use `--backend cpu` for Accelerate-only execution.
 
 - `--max-seconds` explicitly crops the recording. Without it, the whole file is processed.
 - `--prompts` selects prediction tasks. Include `timestamp` for timed annotations, plus `downbeat_meter` and `key` for ABC. The default also includes `structure`, `chord_full` and `melody_full`.
@@ -148,13 +181,13 @@ cargo run --release -p yue2 -- decode --latent outputs/create/latent.npy --vae m
 
 Sampling and ODE overrides use `--config` with the source repository's `yue2_generation_config.json` format. The defaults retain the native generation budgets; no context or token budget is silently shortened. The default VAE tile is 512 latent frames with 16-frame halos; use `--vae-core-frames` to change its memory footprint. Metal keeps acoustic and eligible autoregressive transformer intermediates on the GPU, batches cached layers and grouped-query attention, and converts uploaded BF16 weights on the device. Single-token decoding uses cached BF16 GPU matrix-vector kernels when the device has sufficient memory, with cached Accelerate execution as a fallback. The model retains BF16 rounding and the VAE remains FP32. Weight caches are bounded by available system and GPU memory; immutable acoustic context, growing autoregressive context, and temporary buffers are reused.
 
-Set `YUE2_BACKEND=cpu` to force CPU execution, or `YUE2_AR=cpu` to use Accelerate for single-token decoding while retaining GPU acceleration elsewhere. `YUE2_AR=metal` forces an attempt at GPU token decoding. `YUE2_CPU_CACHE_MB` and `YUE2_GPU_CACHE_MB` override weight-cache budgets within memory limits; zero disables that weight cache. `YUE2_NAR=cpu` selects the eager acoustic layer path, and `YUE2_ATTENTION=cpu` selects CPU attention. Seeds select request-local RNG streams; floating-point kernels can still change sampled output across runs, architectures and implementations.
+Seeds select request-local RNG streams; floating-point kernels can still change sampled output across runs, architectures and implementations.
 
 The VAE graph cache is bounded to four tile shapes per decoder and releases with the VAE. FP32 weights, exact convolution padding and natural output lengths remain unchanged. CPU execution retains the matrix-based decoder.
 
 Single-token Metal attention runs from the first token and splits the full visible context into parallel groups of up to 256 keys. A second pass combines the results using a global softmax when more than one group is needed. The context limit remains 24,576 tokens. Growing autoregressive KV caches use a separate budget of at most 3 GiB, further bounded by physical and recommended GPU memory. The caches reserve request capacity when it fits and release when their Rust cache drops.
 
-On Macs with at least 24 GiB of unified memory, the default GPU cache for converted matrices can use up to 6 GiB. This lets the 5.25 GiB of acoustic transformer weights stay resident across the 64 evaluations in a default render. Use `YUE2_GPU_CACHE_MB` to trade speed for a smaller cache. This setting also limits the separate cache for single-token weights.
+On Macs with at least 24 GiB of unified memory, the default GPU cache for converted matrices can use up to 6 GiB. This lets the 5.25 GiB of acoustic transformer weights stay resident across the 64 evaluations in a default render. Use `--gpu-cache-mib N` to trade speed for a smaller cache. This setting also limits the separate cache for single-token weights.
 
 ### Acoustic synthesis speed
 
@@ -167,7 +200,7 @@ cargo run --release -p yue2 -- generate --plan outputs/preview --output outputs/
 
 The second command reuses the preview's score and runs semantic generation again. For an exact comparison on identical semantic tokens, call `Pipeline::synthesize` with the same `SemanticResult` after changing `generation_config.ode_steps`.
 
-For complete songs that fit in one acoustic chunk, `generate` reuses the conditional KV cache from semantic generation. Staged synthesis, truncated generations and multi-chunk songs rebuild the acoustic context from the supplied tokens. On macOS 15 or later with Apple GPU family 9 or newer, eligible acoustic layers use BF16 scaled dot product attention via MPSGraph. Set `YUE2_ATTENTION=tiled` to select the original tiled Metal attention. The two paths can produce slightly different latents.
+For complete songs that fit in one acoustic chunk, `generate` reuses the conditional KV cache from semantic generation. Staged synthesis, truncated generations and multi-chunk songs rebuild the acoustic context from the supplied tokens. On macOS 15 or later with Apple GPU family 9 or newer, eligible acoustic layers use BF16 scaled dot product attention via MPSGraph. Use `--attention tiled` to select the original tiled Metal attention. The two paths can produce slightly different latents.
 
 To compare performance, run the same request with `--release`, the same checkpoints and a fresh output directory for each run. Check `result.json` for stage timings, token counts and audio duration. The reported `e2e_seconds` covers generation through VAE decoding and excludes checkpoint verification and file export. Run `cargo test -p yue2 --release -- --include-ignored` on a Mac supporting fused attention to check all GPU kernels. On older Metal devices add `--skip fused_acoustic_layer`.
 

@@ -137,9 +137,18 @@ fn tiled_attention_matches_scalar_reference() -> Result<()> {
     let q = matrix(rows, heads * dim, 19)?;
     let k = matrix(rows + prefix, kv * dim, 23)?;
     let v = matrix(rows + prefix, kv * dim, 29)?;
+    for compute in [
+        ComputeConfig::CPU,
+        ComputeConfig {
+            attention: crate::runtime::Attention::Cpu,
+            ..Default::default()
+        },
+    ] {
+        assert!(gpu_attention(compute, &q, &k, &v, heads, kv, dim, None).is_none());
+    }
     for causal in [None, Some(prefix)] {
-        let output =
-            gpu_attention(&q, &k, &v, heads, kv, dim, causal).expect("Metal attention must run");
+        let output = gpu_attention(ComputeConfig::default(), &q, &k, &v, heads, kv, dim, causal)
+            .expect("Metal attention must run");
         for row in [0, 1, 127, 255, 256, 258] {
             let visible = causal.map_or(k.rows, |p| p + row + 1);
             for head in 0..heads {

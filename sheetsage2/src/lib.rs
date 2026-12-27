@@ -11,7 +11,10 @@ mod tokens;
 
 pub use events::{Event, Note};
 pub use features::FeatureOptions;
-pub use native::{Error, Result};
+pub use native::{
+    Error, Result,
+    runtime::{Attention, Backend, ComputeConfig},
+};
 use native::{
     audio,
     checkpoint::{Weights, resolve_model_with_options, sha256_file},
@@ -28,6 +31,7 @@ pub const WINDOW: usize = 300 * RATE;
 
 #[derive(Clone, Debug)]
 pub struct ModelOptions {
+    pub compute: ComputeConfig,
     pub local_files_only: bool,
     pub model: PathBuf,
     pub revision: Option<String>,
@@ -36,6 +40,7 @@ pub struct ModelOptions {
 impl Default for ModelOptions {
     fn default() -> Self {
         Self {
+            compute: ComputeConfig::default(),
             local_files_only: false,
             model: MODEL.into(),
             revision: None,
@@ -50,6 +55,7 @@ pub struct SheetSage2 {
 impl SheetSage2 {
     /// Load a local or Hub checkpoint. The released adapter pins its MERT parent.
     pub fn load(options: &ModelOptions) -> Result<Self> {
+        let compute = options.compute.resolve(cfg!(feature = "metal"))?;
         let revision = options
             .revision
             .as_deref()
@@ -115,6 +121,7 @@ impl SheetSage2 {
                     return Err(invalid("Merged model already contains its encoder"));
                 }
                 encoder::Encoder {
+                    compute,
                     base: weights.submodule("encoder."),
                     scale: None,
                 }
@@ -138,6 +145,7 @@ impl SheetSage2 {
                 }
                 let scale = cfg.get("lora_alpha")?.f64()? as f32 / 64.;
                 encoder::Encoder {
+                    compute,
                     base: Weights::open(path)?,
                     scale: Some(scale),
                 }
@@ -152,6 +160,7 @@ impl SheetSage2 {
         let ids = tokens::prompt_ids(prompts)?;
         let memory = self.encode(samples)?;
         decoder::generate(
+            self.encoder.compute,
             &self.weights,
             &memory,
             ids,
@@ -351,7 +360,14 @@ impl SheetSage2 {
             } else {
                 300. - options.lookahead
             });
-            let tokens = decoder::generate(&self.weights, &memory, ids, stop, &mut capture)?;
+            let tokens = decoder::generate(
+                self.encoder.compute,
+                &self.weights,
+                &memory,
+                ids,
+                stop,
+                &mut capture,
+            )?;
             if tokens.len() > decoder::LIMIT {
                 warnings.push(format!(
                     "Window {} reached the token limit",

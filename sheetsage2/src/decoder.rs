@@ -1,5 +1,6 @@
 //! Incremental BART decoder. Cross-attention keys/values are fixed per window.
 use crate::{
+    ComputeConfig,
     ops::{Dense, Norm, affine, attend, floats, gelu},
     tokens::{EOS, Grammar, METER, TIME, VOCAB},
 };
@@ -21,8 +22,8 @@ struct Attention {
     v: Tensor,
 }
 impl Attention {
-    fn load(w: &Weights, p: &str, memory: Option<&Tensor>) -> Result<Self> {
-        let proj = |s: &str| Dense::load(w, &format!("{p}.{s}_proj"), 512, 512);
+    fn load(compute: ComputeConfig, w: &Weights, p: &str, memory: Option<&Tensor>) -> Result<Self> {
+        let proj = |s: &str| Dense::load(compute, w, &format!("{p}.{s}_proj"), 512, 512);
         let key = proj("k")?;
         let value = proj("v")?;
         let cache = |proj: &Dense| memory.map_or_else(|| Tensor::zeros(0, 512), |x| proj.apply(x));
@@ -41,7 +42,13 @@ impl Attention {
             self.k.append(&self.key.apply(x));
             self.v.append(&self.value.apply(x));
         }
-        let y = attend(&self.query.apply(x), &self.k, &self.v, causal);
+        let y = attend(
+            self.query.compute,
+            &self.query.apply(x),
+            &self.k,
+            &self.v,
+            causal,
+        );
         x.add(&self.out.apply(&y), false);
         self.norm.apply(x);
     }
@@ -54,13 +61,13 @@ struct Layer {
     norm: Norm,
 }
 impl Layer {
-    fn load(w: &Weights, i: usize, memory: &Tensor) -> Result<Self> {
+    fn load(compute: ComputeConfig, w: &Weights, i: usize, memory: &Tensor) -> Result<Self> {
         let p = format!("decoder.layers.{i}");
         Ok(Self {
-            self_attn: Attention::load(w, &format!("{p}.self_attn"), None)?,
-            cross: Attention::load(w, &format!("{p}.encoder_attn"), Some(memory))?,
-            fc1: Dense::load(w, &format!("{p}.fc1"), 512, 2048)?,
-            fc2: Dense::load(w, &format!("{p}.fc2"), 2048, 512)?,
+            self_attn: Attention::load(compute, w, &format!("{p}.self_attn"), None)?,
+            cross: Attention::load(compute, w, &format!("{p}.encoder_attn"), Some(memory))?,
+            fc1: Dense::load(compute, w, &format!("{p}.fc1"), 512, 2048)?,
+            fc2: Dense::load(compute, w, &format!("{p}.fc2"), 2048, 512)?,
             norm: Norm::load(w, &format!("{p}.final_layer_norm"), 512, 1e-5)?,
         })
     }
@@ -75,6 +82,7 @@ impl Layer {
 }
 
 struct Decoder {
+    compute: ComputeConfig,
     layers: Vec<Layer>,
     tokens: Weight,
     positions: Weight,
@@ -82,13 +90,14 @@ struct Decoder {
     offset: usize,
 }
 impl Decoder {
-    fn new(w: &Weights, memory: &Tensor) -> Result<Self> {
+    fn new(compute: ComputeConfig, w: &Weights, memory: &Tensor) -> Result<Self> {
         Ok(Self {
+            compute,
             tokens: w.checked("token_embedding.weight", &[VOCAB, 512])?,
             positions: w.checked("decoder.embed_positions.weight", &[LIMIT + 2, 512])?,
             norm: Norm::load(w, "decoder.layernorm_embedding", 512, 1e-5)?,
             layers: (0..6)
-                .map(|i| Layer::load(w, i, memory))
+                .map(|i| Layer::load(compute, w, i, memory))
                 .collect::<Result<_>>()?,
             offset: 0,
         })
@@ -110,11 +119,17 @@ impl Decoder {
             layer.apply(&mut x);
         }
         capture.hidden(&x);
-        affine(&x.slice(ids.len() - 1, ids.len()), &tokens, &[])
+        affine(
+            self.compute,
+            &x.slice(ids.len() - 1, ids.len()),
+            &tokens,
+            &[],
+        )
     }
 }
 
 pub fn generate(
+    compute: ComputeConfig,
     w: &Weights,
     memory: &Tensor,
     mut ids: Vec<usize>,
@@ -125,7 +140,7 @@ pub fn generate(
     for &id in ids.iter().skip_while(|&&t| t != 3).skip(1) {
         grammar.update(id);
     }
-    let mut decoder = Decoder::new(w, memory)?;
+    let mut decoder = Decoder::new(compute, w, memory)?;
     while ids.len() < LIMIT {
         let logits = decoder.forward(&ids[decoder.offset..], capture);
         capture.prediction(ids.len(), &logits.data, &grammar)?;

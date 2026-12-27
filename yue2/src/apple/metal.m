@@ -4,9 +4,7 @@
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include "shader.inc"
 #include <string.h>
-#include <stdlib.h>
 #include <stdint.h>
-#include <errno.h>
 #include <math.h>
 
 @interface Yue2Context : NSObject
@@ -39,6 +37,7 @@ static size_t vectorBytes, vectorBudget;
 static Yue2Attention *acousticAttention;
 static BOOL vectorMode;
 static size_t weightBytes, weightBudget;
+static size_t defaultWeightBudget, defaultVectorBudget, maxWeightBudget, maxVectorBudget;
 static uint64_t yue2_physical_memory(void) { return NSProcessInfo.processInfo.physicalMemory; }
 
 static void initialize(void) {
@@ -50,7 +49,7 @@ static void initialize(void) {
             lock = maximum_metal_lock();
             weights = [NSMutableDictionary new]; prefixes = [NSMutableDictionary new];
             vectors = [NSMutableDictionary new];arContexts=[NSMutableDictionary new];
-            vectorBudget=MIN(yue2_physical_memory()/4,device.recommendedMaxWorkingSetSize*3/4);
+            defaultVectorBudget=MIN(yue2_physical_memory()/4,device.recommendedMaxWorkingSetSize*3/4);
             prefixBudget = device.hasUnifiedMemory && yue2_physical_memory()>=((size_t)24<<30)
                 ? MIN(yue2_physical_memory()/32,(size_t)1<<30)
                 : MIN(device.hasUnifiedMemory ? yue2_physical_memory()/24
@@ -68,22 +67,24 @@ static void initialize(void) {
                 : MIN(device.recommendedMaxWorkingSetSize/5, (size_t)768<<20);
             if (device.hasUnifiedMemory && yue2_physical_memory()>=((size_t)24<<30))
                 automatic=MIN(yue2_physical_memory()/4,(size_t)6<<30);
-            NSString *setting = NSProcessInfo.processInfo.environment[@"YUE2_GPU_CACHE_MB"];
-            weightBudget=automatic;
-            if (setting) {
-                const char *start=setting.UTF8String;char *end=NULL;errno=0;
-                unsigned long long mb=strtoull(start,&end,10);
-                if (!errno && end!=start && *end=='\0' && *start!='-'
-                    && mb<=SIZE_MAX/(1<<20)) {
-                    weightBudget=(size_t)mb*(1<<20);
-                    vectorBudget=MIN(weightBudget,MIN(yue2_physical_memory()/3,
-                        device.recommendedMaxWorkingSetSize*3/4));
-                }
-            }
-            weightBudget=MIN(weightBudget,MIN(yue2_physical_memory()/3,
-                device.recommendedMaxWorkingSetSize/2));
+            maxWeightBudget=MIN(yue2_physical_memory()/3,device.recommendedMaxWorkingSetSize/2);
+            maxVectorBudget=MIN(yue2_physical_memory()/3,device.recommendedMaxWorkingSetSize*3/4);
+            defaultWeightBudget=MIN(automatic,maxWeightBudget);
         }
     });
+}
+
+static size_t vectorLimit(size_t limit) {
+    return limit == SIZE_MAX ? defaultVectorBudget : MIN(limit,maxVectorBudget);
+}
+
+// The weight stores are shared. Apply the caller's limit under the Metal lock
+// before looking up entries, including when switching to a smaller budget.
+static void applyCacheLimit(size_t limit) {
+    weightBudget = limit == SIZE_MAX ? defaultWeightBudget : MIN(limit,maxWeightBudget);
+    vectorBudget = vectorLimit(limit);
+    if (weightBytes > weightBudget) { [weights removeAllObjects]; weightBytes = 0; }
+    if (vectorBytes > vectorBudget) { [vectors removeAllObjects]; vectorBytes = 0; }
 }
 
 static id<MTLComputePipelineState> packBF16, unpackBF16, rms, rotary, point, merge;
@@ -189,10 +190,11 @@ static MPSMatrix *converted(const uint8_t *raw,int dtype,BOOL rounded,
     return maximum_metal_view(gpu,n,k,stride);
 }
 int yue2_metal_linear(const float *a,const uint8_t *raw,size_t mapping,
-                      int dtype,int rounded,float *c,size_t m,size_t n,size_t k) {
+                      int dtype,int rounded,float *c,size_t m,size_t n,size_t k,size_t cacheLimit) {
     initialize(); if (!queue) return 0;
     @autoreleasepool {
         [lock lock];
+        applyCacheLimit(cacheLimit);
         if (vectorMode) { [vectors removeAllObjects];vectorBytes=0;vectorMode=NO;[arContexts removeAllObjects];arContextBytes=0; }
         id<MTLCommandBuffer> command=[queue commandBuffer];
         if (!command) { [lock unlock];return 0; }
@@ -364,10 +366,11 @@ static BOOL encodeFastAttention(MPSCommandBuffer *command,Yue2Attention *a,Atten
 }
 int yue2_metal_stack(const float *input,float *out,const GpuLayer *layers,size_t count,
     size_t rows,size_t hidden,size_t heads,size_t kv,size_t dim,size_t intermediate,
-    size_t prefix,size_t cache,float eps,const float *cosine,const float *sine,int allowFused) {
+    size_t prefix,size_t cache,float eps,const float *cosine,const float *sine,int allowFused,size_t cacheLimit) {
     initialize();if (!queue) return 0;
     @autoreleasepool {
         [lock lock];
+        applyCacheLimit(cacheLimit);
         loadPipelines();
         if (!rms||!rotary||!point||!merge) { [lock unlock];return 0; }
         size_t qwidth=heads*dim,kwidth=kv*dim,keys=prefix+rows;
@@ -482,8 +485,8 @@ int yue2_metal_stack(const float *input,float *out,const GpuLayer *layers,size_t
 }
 
 // Raw BF16 weights halve memory traffic for bandwidth-bound token decoding.
-int yue2_metal_vector_default(void) {
-    initialize();return queue && vectorBudget>=((size_t)2<<30);
+int yue2_metal_vector_default(size_t limit) {
+    initialize();return queue && vectorLimit(limit)>=((size_t)2<<30);
 }
 typedef struct { uint32_t rows,cols,dtype,bf16; } VectorShape;
 static void dispatchVector(id<MTLComputeCommandEncoder> encoder,VectorShape shape) {
@@ -494,10 +497,11 @@ static void dispatchVector(id<MTLComputeCommandEncoder> encoder,VectorShape shap
     [encoder dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
 }
 int yue2_metal_vector(const float *input,const uint8_t *raw,size_t mapping,int dtype,
-    int rounded,int priority,float *out,size_t rows,size_t cols) {
+    int rounded,int priority,float *out,size_t rows,size_t cols,size_t cacheLimit) {
     initialize();if (!queue) return 0;
     @autoreleasepool {
         [lock lock];
+        applyCacheLimit(cacheLimit);
         loadPipelines();
         if (!weightVector) { [lock unlock];return 0; }
         if (!vectorMode) {
@@ -670,10 +674,11 @@ static BOOL encodeVector(id<MTLCommandBuffer> command,id<MTLBuffer> input,
 }
 int yue2_metal_ar_stack(const float *input,float *out,float *shadow,const GpuLayer *layers,
     size_t count,size_t hidden,size_t heads,size_t kv,size_t dim,size_t intermediate,
-    size_t prefix,size_t reserved,size_t cache,float eps,const float *cosine,const float *sine) {
+    size_t prefix,size_t reserved,size_t cache,float eps,const float *cosine,const float *sine,size_t cacheLimit) {
     initialize();if (!queue||!count||!kv||!dim||prefix>=24576||reserved<=prefix||reserved>24576) return 0;
     @autoreleasepool {
         [lock lock];
+        applyCacheLimit(cacheLimit);
         loadPipelines();
         if (!rms||!rotary||!point||!cachedAttention||!appendContext||!weightVector) {
             [lock unlock];return 0;

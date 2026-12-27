@@ -1,8 +1,30 @@
 //! Row-major FP32 compute with checkpoint-native BF16 rounding and Apple BLAS.
-use crate::{Result, checkpoint::Weight, invalid};
+use crate::{Result, RuntimeConfig, checkpoint::Weight, invalid};
 #[cfg(all(test, feature = "metal"))]
 mod attention_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn vector_policy_follows_each_runtime() {
+        assert!(metal_available());
+        let automatic = RuntimeConfig::default();
+        let disabled = RuntimeConfig {
+            gpu_cache_mib: Some(0),
+            ..automatic
+        };
+        let before = vector_backend_enabled(&automatic);
+        assert!(!vector_backend_enabled(&disabled));
+        assert!(vector_backend_enabled(&RuntimeConfig {
+            ar: Backend::Metal,
+            ..disabled
+        }));
+        assert!(!vector_backend_enabled(&RuntimeConfig {
+            ar: Backend::Cpu,
+            ..automatic
+        }));
+        assert_eq!(vector_backend_enabled(&automatic), before);
+    }
 
     #[test]
     #[ignore = "requires macOS 15 and an Apple family 9 or newer GPU"]
@@ -62,6 +84,7 @@ mod attention_tests {
                     ones.as_ptr(),
                     zero.as_ptr(),
                     fused,
+                    usize::MAX,
                 )
             };
             assert_eq!(status, 1 + fused, "requested attention path did not run");
@@ -109,6 +132,7 @@ mod attention_tests {
                     actual.as_mut_ptr(),
                     rows,
                     cols,
+                    usize::MAX,
                 )
             };
             assert_ne!(ok, 0);
@@ -159,9 +183,18 @@ mod attention_tests {
                         key.rows += 1;
                         value.rows += 1;
                     }
-                    let actual =
-                        gpu_cached_attention(&query, &key, &value, heads, kv, dim, cache, 0)
-                            .expect("GPU attention must execute rather than skip the test");
+                    let actual = gpu_cached_attention(
+                        &RuntimeConfig::default(),
+                        &query,
+                        &key,
+                        &value,
+                        heads,
+                        kv,
+                        dim,
+                        cache,
+                        0,
+                    )
+                    .expect("GPU attention must execute rather than skip the test");
                     for head in 0..heads {
                         let kh = head / (heads / kv);
                         let scale = (dim as f32).sqrt().recip() as f64;
@@ -205,6 +238,8 @@ mod attention_tests {
         }
     }
 }
+#[cfg(feature = "metal")]
+use crate::runtime::{Attention, Backend, NarMode};
 pub use native::tensor::*;
 use std::{
     cell::RefCell,
@@ -230,7 +265,7 @@ unsafe extern "C" {
 
 #[cfg(feature = "metal")]
 unsafe extern "C" {
-    fn yue2_metal_vector_default() -> i32;
+    fn yue2_metal_vector_default(cache_limit: usize) -> i32;
     fn yue2_metal_vector(
         input: *const f32,
         raw: *const u8,
@@ -241,6 +276,7 @@ unsafe extern "C" {
         out: *mut f32,
         rows: usize,
         cols: usize,
+        cache_limit: usize,
     ) -> i32;
     fn yue2_metal_clear_weights();
     fn yue2_metal_release_model();
@@ -255,6 +291,7 @@ unsafe extern "C" {
         m: usize,
         n: usize,
         k: usize,
+        cache_limit: usize,
     ) -> i32;
     fn yue2_metal_ar_stack(
         input: *const f32,
@@ -273,6 +310,7 @@ unsafe extern "C" {
         eps: f32,
         cos: *const f32,
         sin: *const f32,
+        cache_limit: usize,
     ) -> i32;
     fn yue2_metal_stack(
         x: *const f32,
@@ -291,6 +329,7 @@ unsafe extern "C" {
         cos: *const f32,
         sin: *const f32,
         allow_fused: i32,
+        cache_limit: usize,
     ) -> i32;
     fn yue2_metal_cached_attention(
         q: *const f32,
@@ -326,6 +365,7 @@ pub(crate) struct GpuLayer {
 }
 #[cfg(feature = "metal")]
 pub(crate) fn gpu_stack(
+    runtime: &RuntimeConfig,
     x: &Tensor,
     layers: &[GpuLayer],
     heads: usize,
@@ -339,9 +379,8 @@ pub(crate) fn gpu_stack(
     sin: &Tensor,
 ) -> Option<Tensor> {
     if x.rows < 64
-        || !metal_available()
-        || std::env::var("YUE2_NAR").as_deref() == Ok("cpu")
-        || std::env::var("YUE2_ATTENTION").as_deref() == Ok("cpu")
+        || !runtime.compute.metal_attention()
+        || runtime.nar == NarMode::Eager
         || !dim.is_multiple_of(32)
         || !x.cols.is_multiple_of(16)
         || !intermediate.is_multiple_of(16)
@@ -379,13 +418,15 @@ pub(crate) fn gpu_stack(
             eps,
             cos.data.as_ptr(),
             sin.data.as_ptr(),
-            i32::from(std::env::var("YUE2_ATTENTION").as_deref() != Ok("tiled")),
+            i32::from(runtime.compute.attention == Attention::Auto),
+            runtime.gpu_cache_bytes(),
         )
     };
     (ok != 0).then_some(out)
 }
 #[cfg(feature = "metal")]
 pub(crate) fn gpu_ar_stack(
+    runtime: &RuntimeConfig,
     x: &Tensor,
     layers: &[GpuLayer],
     heads: usize,
@@ -403,9 +444,8 @@ pub(crate) fn gpu_ar_stack(
         || prefix >= 24576
         || dim > 256
         || !dim.is_multiple_of(32)
-        || !metal_available()
-        || !vector_backend_enabled()
-        || std::env::var("YUE2_ATTENTION").as_deref() == Ok("cpu")
+        || !runtime.compute.metal_attention()
+        || !vector_backend_enabled(runtime)
     {
         return None;
     }
@@ -429,6 +469,7 @@ pub(crate) fn gpu_ar_stack(
             eps,
             cos.data.as_ptr(),
             sin.data.as_ptr(),
+            runtime.gpu_cache_bytes(),
         )
     };
     (ok != 0).then_some((out, shadow))
@@ -442,7 +483,8 @@ struct ConvertedWeight {
 struct WeightCache {
     values: HashMap<WeightKey, ConvertedWeight>,
     bytes: usize,
-    budget: usize,
+    automatic: usize,
+    maximum: usize,
 }
 // The CPU cache needs a memory budget even when the Metal bridge is absent.
 fn physical_memory() -> usize {
@@ -486,16 +528,11 @@ fn weight_cache() -> &'static Mutex<WeightCache> {
             physical.saturating_sub(2 * gib) / 2
         }
         .min(8 * gib);
-        let budget = std::env::var("YUE2_CPU_CACHE_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .and_then(|v| v.checked_mul(1 << 20))
-            .unwrap_or(automatic)
-            .min(physical.saturating_mul(2) / 3);
         Mutex::new(WeightCache {
             values: HashMap::new(),
             bytes: 0,
-            budget,
+            automatic,
+            maximum: physical.saturating_mul(2) / 3,
         })
     })
 }
@@ -533,6 +570,7 @@ pub fn weight_cache_bytes() -> usize {
         .bytes
 }
 fn converted_weight(
+    runtime: &RuntimeConfig,
     weight: &Weight,
     bf16: bool,
     begin: usize,
@@ -547,12 +585,20 @@ fn converted_weight(
     };
     let key = (map, offset + begin * width, count, bf16);
     let mut cache = weight_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let budget = runtime
+        .cpu_cache_mib
+        .map_or(cache.automatic, |mib| mib << 20)
+        .min(cache.maximum);
+    if cache.bytes > budget {
+        cache.values.clear();
+        cache.bytes = 0;
+    }
     if let Some(value) = cache.values.get(&key) {
         return Some(value.values.clone());
     }
     let bytes = count.checked_mul(4)?;
     // Keep admitted matrices rather than cycling an LRU through every layer.
-    if bytes > cache.budget.saturating_sub(cache.bytes) {
+    if bytes > budget.saturating_sub(cache.bytes) {
         return None;
     }
     let mut values = Vec::new();
@@ -577,16 +623,16 @@ thread_local! {
     static WEIGHT_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 #[cfg(feature = "metal")]
-fn vector_backend_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("YUE2_AR").as_deref() {
-        Ok("metal") => true,
-        Ok("cpu") => false,
-        _ => unsafe { yue2_metal_vector_default() != 0 },
-    })
+fn vector_backend_enabled(runtime: &RuntimeConfig) -> bool {
+    match runtime.ar {
+        Backend::Metal => true,
+        Backend::Cpu => false,
+        Backend::Auto => unsafe { yue2_metal_vector_default(runtime.gpu_cache_bytes()) != 0 },
+    }
 }
 #[cfg(feature = "metal")]
 pub(crate) fn gpu_cached_attention(
+    runtime: &RuntimeConfig,
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
@@ -599,9 +645,8 @@ pub(crate) fn gpu_cached_attention(
     if q.rows != 1
         || !(1..=24576).contains(&k.rows)
         || dim > 256
-        || !metal_available()
-        || !vector_backend_enabled()
-        || std::env::var("YUE2_ATTENTION").as_deref() == Ok("cpu")
+        || !runtime.compute.metal_attention()
+        || !vector_backend_enabled(runtime)
     {
         return None;
     }
@@ -623,6 +668,7 @@ pub(crate) fn gpu_cached_attention(
     (ok != 0).then_some(out)
 }
 pub(crate) fn cached_linear_f32(
+    runtime: &RuntimeConfig,
     input: &[f32],
     weight: &[f32],
     out: &mut [f32],
@@ -637,7 +683,7 @@ pub(crate) fn cached_linear_f32(
     #[cfg(feature = "metal")]
     if rows >= 32
         && rows.saturating_mul(outputs).saturating_mul(cols) >= 32_000_000
-        && metal_available()
+        && runtime.compute.metal_enabled()
     {
         let ok = unsafe {
             yue2_metal_linear(
@@ -650,6 +696,7 @@ pub(crate) fn cached_linear_f32(
                 rows,
                 outputs,
                 cols,
+                runtime.gpu_cache_bytes(),
             )
         };
         if ok != 0 {
@@ -657,7 +704,18 @@ pub(crate) fn cached_linear_f32(
         }
     }
     gemm(
-        input, weight, out, rows, outputs, cols, true, cols, cols, outputs, 0.,
+        runtime.compute,
+        input,
+        weight,
+        out,
+        rows,
+        outputs,
+        cols,
+        true,
+        cols,
+        cols,
+        outputs,
+        0.,
     );
 }
 #[derive(Clone)]
@@ -719,10 +777,16 @@ impl Linear {
         });
         cache.bytes -= removed;
     }
-    pub fn apply(&self, x: &Tensor) -> Tensor {
-        self.apply_range(x, 0, self.weight.shape[0])
+    pub fn apply(&self, runtime: &RuntimeConfig, x: &Tensor) -> Tensor {
+        self.apply_range(runtime, x, 0, self.weight.shape[0])
     }
-    pub fn apply_range(&self, x: &Tensor, begin: usize, end: usize) -> Tensor {
+    pub fn apply_range(
+        &self,
+        runtime: &RuntimeConfig,
+        x: &Tensor,
+        begin: usize,
+        end: usize,
+    ) -> Tensor {
         assert!(begin < end && end <= self.weight.shape[0]);
         let out = end - begin;
         let input = self.weight.shape[1];
@@ -739,9 +803,9 @@ impl Linear {
         if self.vector_backend != 0
             && x.rows == 1
             && out.saturating_mul(input) >= 1_000_000
-            && metal_available()
+            && runtime.compute.metal_enabled()
         {
-            if vector_backend_enabled() {
+            if vector_backend_enabled(runtime) {
                 let dtype = match self.weight.dtype {
                     crate::checkpoint::DType::BF16 => 0,
                     crate::checkpoint::DType::F32 => 1,
@@ -760,6 +824,7 @@ impl Linear {
                         y.data.as_mut_ptr(),
                         out,
                         input,
+                        runtime.gpu_cache_bytes(),
                     )
                 };
                 if ok != 0 {
@@ -771,7 +836,7 @@ impl Linear {
         #[cfg(feature = "metal")]
         if x.rows >= 32
             && x.rows.saturating_mul(out).saturating_mul(input) >= 32_000_000
-            && metal_available()
+            && runtime.compute.metal_enabled()
         {
             let dtype = match self.weight.dtype {
                 crate::checkpoint::DType::BF16 => 0,
@@ -791,6 +856,7 @@ impl Linear {
                     x.rows,
                     out,
                     input,
+                    runtime.gpu_cache_bytes(),
                 )
             };
             if ok != 0 {
@@ -799,7 +865,7 @@ impl Linear {
             }
         }
         let cached = if x.rows == 1 {
-            converted_weight(&self.weight, self.bf16, begin * input, end * input)
+            converted_weight(runtime, &self.weight, self.bf16, begin * input, end * input)
         } else {
             None
         };
@@ -824,7 +890,7 @@ impl Linear {
             return y;
         }
         // Conversion panels bound RAM even for the 184704 x 2048 vocabulary.
-        let panel = if x.rows >= 32 && metal_available() {
+        let panel = if x.rows >= 32 && runtime.compute.metal_enabled() {
             1024
         } else {
             256
@@ -862,6 +928,7 @@ impl Linear {
                     }
                 } else {
                     gemm(
+                        runtime.compute,
                         &x.data,
                         w,
                         &mut y.data[start..],

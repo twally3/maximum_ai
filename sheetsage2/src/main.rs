@@ -1,10 +1,12 @@
-use native::{invalid, tensor::backend_name};
+use native::invalid;
 use sheetsage2::{ModelOptions, Options, Result, SheetSage2};
 use std::{collections::BTreeMap, path::PathBuf};
 
 const HELP: &str = "SheetSage2 · native macOS transcription
 
 Usage: sheetsage2 AUDIO [OPTIONS]
+  --backend auto|cpu|metal   Select the compute backend (default auto)
+  --attention auto|cpu|tiled Select the attention path (default auto)
   --output DIR            Fresh output directory (default output)
   --model PATH_OR_ID      Adapter (default m-a-p/SheetSage2)
   --revision COMMIT       Pin the adapter revision
@@ -50,8 +52,8 @@ fn run() -> Result<()> {
                 }
                 String::new()
             }
-            "--output" | "--model" | "--revision" | "--base-model" | "--max-seconds"
-            | "--overlap" | "--lookahead" | "--preset" => args
+            "--backend" | "--attention" | "--output" | "--model" | "--revision"
+            | "--base-model" | "--max-seconds" | "--overlap" | "--lookahead" | "--preset" => args
                 .next()
                 .filter(|v| !v.starts_with("--"))
                 .ok_or_else(|| invalid(format!("Missing value for {arg}")))?,
@@ -65,6 +67,14 @@ fn run() -> Result<()> {
             return Err(invalid(format!("Duplicate {arg}")));
         }
     }
+    let mut model = ModelOptions::default();
+    if let Some(value) = flags.get("--backend") {
+        model.compute.backend = value.parse()?;
+    }
+    if let Some(value) = flags.get("--attention") {
+        model.compute.attention = value.parse()?;
+    }
+    model.compute = model.compute.resolve(cfg!(feature = "metal"))?;
     let path = input.ok_or_else(|| invalid(HELP))?;
     if !path.is_file() {
         return Err(invalid(format!("Missing audio file {}", path.display())));
@@ -98,14 +108,13 @@ fn run() -> Result<()> {
         options.max_seconds = Some(s.parse()?);
     }
     options.validate()?;
-    let mut model = ModelOptions::default();
     if let Some(id) = flags.get("--model") {
         model.model = id.into();
     }
     model.revision = flags.remove("--revision");
     model.base_model = flags.get("--base-model").map(PathBuf::from);
     model.local_files_only = flags.contains_key("--local-files-only");
-    eprintln!("SheetSage2 FP32 · {}", backend_name());
+    eprintln!("SheetSage2 FP32 · {}", model.compute.backend_name());
     let capture = sheetsage2::FeatureOptions {
         embeddings: flags.contains_key("--export-embeddings"),
         all_layers: flags.contains_key("--all-layers"),

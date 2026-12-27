@@ -214,10 +214,10 @@ fn attention_cache_prefix_matches_causal_batch() {
     for (i, v) in q.data.iter_mut().enumerate() {
         *v = (i % 17) as f32 * 0.1;
     }
-    let batch = ops::attend(&q, &q, &q, true);
+    let batch = ops::attend(ComputeConfig::default(), &q, &q, &q, true);
     for i in 0..4 {
         let kv = q.slice(0, i + 1);
-        let out = ops::attend(&q.slice(i, i + 1), &kv, &kv, true);
+        let out = ops::attend(ComputeConfig::default(), &q.slice(i, i + 1), &kv, &kv, true);
         for (v, w) in out.data.iter().zip(batch.row(i)) {
             assert!((v - w).abs() < 1e-5);
         }
@@ -232,7 +232,7 @@ fn cached_model() -> Result<SheetSage2> {
             cache.join("m-a-p--MERT-v2-FullSong/ef3b0e441d17b9f6ecd3b031d8d6d2d8f25fc683"),
         ),
         local_files_only: true,
-        revision: None,
+        ..Default::default()
     })
 }
 
@@ -246,7 +246,7 @@ fn python_reference_silence() -> Result<()> {
     let result = model.transcribe_pcm(&samples, &Options::default())?;
     eprintln!(
         "SheetSage2 on {} took {:.3?}",
-        native::tensor::backend_name(),
+        model.encoder.compute.backend_name(),
         start.elapsed()
     );
     assert_eq!(

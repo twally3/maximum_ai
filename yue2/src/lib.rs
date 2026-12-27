@@ -8,6 +8,8 @@ pub mod cli;
 pub mod model;
 pub mod pipeline;
 pub mod protocol;
+pub mod runtime;
+pub use runtime::RuntimeConfig;
 pub mod sampling;
 pub mod tensor;
 pub mod tokenizer;
