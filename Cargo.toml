@@ -2,6 +2,16 @@
 members = ["native", "sheetsage2", "yue2"]
 resolver = "3"
 
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+native = { path = "native", default-features = false }
+sheetsage2 = { path = "sheetsage2", default-features = false }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -1,8 +1,10 @@
 [package]
 name = "yue2"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
-native = { path = "../native" }
-sheetsage2 = { path = "../sheetsage2" }
+native.workspace = true
+sheetsage2.workspace = true
