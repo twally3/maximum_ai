@@ -2,7 +2,7 @@
 use native::{
     Result,
     checkpoint::{DType, Weight, Weights},
-    tensor::{Tensor, gemm, gemm_cpu, gpu_attention, softmax_row},
+    tensor::{Tensor, gemm, gemm_cpu, softmax_row},
 };
 use std::borrow::Cow;
 
@@ -117,9 +117,11 @@ pub fn gelu(x: &mut Tensor) {
 
 /// SDPA for 64-wide heads. Tile the CPU path to bound memory on full songs.
 pub fn attend(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Tensor {
+    #[cfg(feature = "metal")]
     let heads = q.cols / 64;
     let prefix = if causal { Some(k.rows - q.rows) } else { None };
-    if let Some(out) = gpu_attention(q, k, v, heads, heads, 64, prefix) {
+    #[cfg(feature = "metal")]
+    if let Some(out) = native::tensor::gpu_attention(q, k, v, heads, heads, 64, prefix) {
         return out;
     }
     let mut out = Tensor::zeros(q.rows, q.cols);

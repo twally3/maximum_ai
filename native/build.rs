@@ -1,12 +1,16 @@
 use std::{env, path::PathBuf, process::Command};
 fn main() {
-    println!("cargo:rerun-if-changed=src/metal.m");
-    println!("cargo:rerun-if-changed=src/attention.metal");
-    println!("cargo:rerun-if-changed=src/vae_graph.m");
     let target = env::var("TARGET").unwrap();
     if !target.contains("apple-darwin") {
         panic!("The native crate currently supports macOS only");
     }
+    println!("cargo:rerun-if-changed=build.rs");
+    if !cfg!(feature = "metal") {
+        return;
+    }
+    println!("cargo:rerun-if-changed=src/metal.m");
+    println!("cargo:rerun-if-changed=src/attention.metal");
+    println!("cargo:rerun-if-changed=src/vae_graph.m");
     let arch = if target.starts_with("aarch64") {
         "arm64"
     } else {

@@ -1,9 +1,25 @@
+#[cfg(feature = "covers")]
+use crate::pipeline::ArtifactDirectory;
 use crate::{
     Result, audio, invalid, json,
-    pipeline::{ArtifactDirectory, Pipeline, SymbolicPlan},
+    pipeline::{Pipeline, SymbolicPlan},
     protocol::{Cot, SongRequest},
 };
 use std::{collections::BTreeMap, path::PathBuf};
+
+#[cfg(feature = "covers")]
+const COVER_HELP: &str =
+    "  --cover-audio FILE      Transcribe audio before plan or generate (default melody)
+  --sheetsage-model ID    SheetSage2 adapter path or Hub ID
+  --sheetsage-revision ID Pin the adapter revision
+  --mert-model ID         MERT-v2-FullSong path or Hub ID
+";
+#[cfg(not(feature = "covers"))]
+const COVER_HELP: &str = "";
+
+const TRANSCRIPTION_OPTIONS: &[&str] =
+    &["--sheetsage-model", "--sheetsage-revision", "--mert-model"];
+
 pub fn run(default_command: &str) -> Result<i32> {
     let mut args = std::env::args().skip(1).peekable();
     let command = if args.peek().is_some_and(|s| !s.starts_with('-')) {
@@ -15,18 +31,36 @@ pub fn run(default_command: &str) -> Result<i32> {
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!(
-                "YuE2 native macOS inference\n\nUsage: yue2 [generate|plan|decode] --output PATH [OPTIONS]\n\n  --request FILE          JSON song request (default yue2/examples/song.json)\n  --abc-file FILE         External ABC score\n  --cover-audio FILE      Transcribe audio before plan or generate (default melody)\n  --sheetsage-model ID    SheetSage2 adapter path or Hub ID\n  --sheetsage-revision ID Pin the adapter revision\n  --mert-model ID         MERT-v2-FullSong path or Hub ID\n  --cot full|melody|off    Symbolic planning mode\n  --model PATH_OR_ID      YuE2-3B checkpoint (default m-a-p/YuE2-3B)\n  --vae PATH_OR_ID        Stereo VAE checkpoint (default m-a-p/YuE2-Vae)\n  --revision COMMIT       Pin the transformer revision\n  --vae-revision COMMIT   Pin the VAE revision\n  --seed INTEGER          Request-local seed\n  --config FILE           Native generation configuration overrides\n  --ode-steps N           Acoustic midpoint steps (overrides config, default 32)\n  --plan DIRECTORY        Restore an exact saved plan for generation\n  --latent FILE           FP32 latent.npy for decode\n  --vae-core-frames N      Decoder tile size (default 512)\n\nRun cargo run --release --example generate -- --output outputs/create"
+                "YuE2 native macOS inference
+
+Usage: yue2 [generate|plan|decode] --output PATH [OPTIONS]
+
+  --request FILE          JSON song request (default yue2/examples/song.json)
+  --abc-file FILE         External ABC score
+{COVER_HELP}  --cot full|melody|off    Symbolic planning mode
+  --model PATH_OR_ID      YuE2-3B checkpoint (default m-a-p/YuE2-3B)
+  --vae PATH_OR_ID        Stereo VAE checkpoint (default m-a-p/YuE2-Vae)
+  --revision COMMIT       Pin the transformer revision
+  --vae-revision COMMIT   Pin the VAE revision
+  --seed INTEGER          Request-local seed
+  --config FILE           Native generation configuration overrides
+  --ode-steps N           Acoustic midpoint steps (overrides config, default 32)
+  --plan DIRECTORY        Restore an exact saved plan for generation
+  --latent FILE           FP32 latent.npy for decode
+  --vae-core-frames N      Decoder tile size (default 512)
+
+Run cargo run --release --example generate -- --output outputs/create"
             );
             return Ok(0);
         }
-        if ![
+        if arg == "--cover-audio" || TRANSCRIPTION_OPTIONS.contains(&arg.as_str()) {
+            if !cfg!(feature = "covers") {
+                return Err(invalid(format!("{arg} requires the 'covers' feature")));
+            }
+        } else if ![
             "--output",
             "--request",
             "--abc-file",
-            "--cover-audio",
-            "--sheetsage-model",
-            "--sheetsage-revision",
-            "--mert-model",
             "--cot",
             "--model",
             "--vae",
@@ -50,7 +84,9 @@ pub fn run(default_command: &str) -> Result<i32> {
             return Err(invalid("Duplicate command-line option"));
         }
     }
+    #[cfg(feature = "covers")]
     let cover = flags.get("--cover-audio");
+    #[cfg(feature = "covers")]
     if let Some(source) = cover {
         if !matches!(command.as_str(), "plan" | "generate")
             || ["--abc-file", "--plan", "--latent"]
@@ -64,10 +100,7 @@ pub fn run(default_command: &str) -> Result<i32> {
         if !std::path::Path::new(source).is_file() {
             return Err(invalid(format!("Missing source audio {source}")));
         }
-    } else if ["--sheetsage-model", "--sheetsage-revision", "--mert-model"]
-        .iter()
-        .any(|&k| flags.contains_key(k))
-    {
+    } else if TRANSCRIPTION_OPTIONS.iter().any(|&k| flags.contains_key(k)) {
         return Err(invalid("Transcription model options require --cover-audio"));
     }
     let ode_steps = flags
@@ -133,6 +166,9 @@ pub fn run(default_command: &str) -> Result<i32> {
         .get("--config")
         .map(|path| crate::protocol::GenerationConfig::from_json(&json::read(path)?))
         .transpose()?;
+    #[cfg(not(feature = "covers"))]
+    let cover_dir = None;
+    #[cfg(feature = "covers")]
     let cover_dir = if let Some(source) = cover {
         if request.abc.is_some() {
             return Err(invalid("A cover source conflicts with request ABC"));

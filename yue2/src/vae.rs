@@ -6,8 +6,11 @@ use crate::{
     json::{self, Value},
     tensor::{self, Tensor},
 };
-use std::{ffi::c_void, path::Path, sync::Mutex};
+use std::path::Path;
+#[cfg(feature = "metal")]
+use std::{ffi::c_void, sync::Mutex};
 
+#[cfg(feature = "metal")]
 #[repr(C)]
 #[derive(Default)]
 struct GraphNode {
@@ -26,6 +29,7 @@ struct GraphNode {
     alpha: *const f32,
     beta: *const f32,
 }
+#[cfg(feature = "metal")]
 unsafe extern "C" {
     fn yue2_vae_graph_create(
         nodes: *const GraphNode,
@@ -36,10 +40,13 @@ unsafe extern "C" {
     fn yue2_vae_graph_run(graph: *mut c_void, input: *const f32, output: *mut f32) -> i32;
     fn yue2_vae_graph_free(graph: *mut c_void);
 }
+#[cfg(feature = "metal")]
 struct Graph(*mut c_void);
 // The retained Objective-C graph owns its constants and buffers. Every access
 // runs under Vae::graphs' mutex, including GPU execution and destruction.
+#[cfg(feature = "metal")]
 unsafe impl Send for Graph {}
+#[cfg(feature = "metal")]
 impl Drop for Graph {
     fn drop(&mut self) {
         unsafe { yue2_vae_graph_free(self.0) }
@@ -322,6 +329,7 @@ enum Op {
     Residual(Box<Op>),
 }
 impl Op {
+    #[cfg(feature = "metal")]
     fn graph_nodes(
         &self,
         nodes: &mut Vec<GraphNode>,
@@ -611,6 +619,7 @@ fn network(w: &Weights, name: &str, v: &Value, decoder: bool) -> Result<Op> {
 pub struct Vae {
     decoder: Op,
     encoder: Option<Op>,
+    #[cfg(feature = "metal")]
     graphs: Mutex<Vec<(usize, Graph)>>,
     pub sample_rate: usize,
     pub latent_dim: usize,
@@ -619,6 +628,7 @@ pub struct Vae {
     pub core_frames: usize,
     pub halo_frames: usize,
 }
+#[cfg(feature = "metal")]
 impl Drop for Vae {
     fn drop(&mut self) {
         tensor::clear_gpu_weight_cache();
@@ -626,11 +636,11 @@ impl Drop for Vae {
 }
 impl Vae {
     pub fn backend_name(&self) -> &'static str {
+        #[cfg(feature = "metal")]
         if tensor::metal_available() {
-            "Metal MPSGraph FP32"
-        } else {
-            "eager FP32 convolution"
+            return "Metal MPSGraph FP32";
         }
+        "eager FP32 convolution"
     }
     pub fn open(path: impl AsRef<Path>, decoder_only: bool) -> Result<Self> {
         let path = path.as_ref();
@@ -653,6 +663,7 @@ impl Vae {
         }
         Ok(Self {
             decoder: network(&w, "decoder", decoder_config, true)?,
+            #[cfg(feature = "metal")]
             graphs: Mutex::new(Vec::new()),
             encoder: if decoder_only {
                 None
@@ -687,6 +698,9 @@ impl Vae {
     }
     pub fn decode(&self, z: &Tensor) -> Result<Tensor> {
         self.validate_latent(z)?;
+        #[cfg(not(feature = "metal"))]
+        let out = self.decoder.apply(z.clone());
+        #[cfg(feature = "metal")]
         let out = if tensor::metal_available() {
             let mut graphs = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
             if !graphs.iter().any(|(frames, _)| *frames == z.rows) {
@@ -803,7 +817,7 @@ impl Vae {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "metal"))]
 mod tests {
     use super::*;
 

@@ -46,7 +46,7 @@ fn rejects_conflicting_cover_sources_and_modes() {
 }
 
 #[test]
-#[ignore = "requires the four cached models, Metal and Core Audio"]
+#[ignore = "requires the four cached models, Core Audio and a release build"]
 fn direct_cover_saves_both_stages() -> Result<()> {
     // Use local paths so an integration test never downloads missing weights.
     let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("../models");

@@ -31,7 +31,7 @@ static size_t vectorBytes, vectorBudget;
 static Yue2Attention *acousticAttention;
 static BOOL vectorMode;
 static size_t weightBytes, weightBudget;
-uint64_t yue2_physical_memory(void) { return NSProcessInfo.processInfo.physicalMemory; }
+static uint64_t yue2_physical_memory(void) { return NSProcessInfo.processInfo.physicalMemory; }
 
 static void initialize(void) {
     static dispatch_once_t once;

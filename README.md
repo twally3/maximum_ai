@@ -16,6 +16,21 @@ cargo build --workspace --release
 
 All dependencies are local workspace crates. Neither executable requires Python, FFmpeg, a package manager or downloaded model code. Commands below use the workspace root as the working directory. The model cache lives under `models/`. Choose a fresh directory for each output.
 
+## Build features
+
+All three crates enable `metal` by default. This builds the Metal bridge and keeps Accelerate available for CPU execution. CPU-only builds skip the bridge, shaders and Metal frameworks. They still require macOS.
+
+YuE2 also enables `covers` by default. This adds SheetSage2 for direct audio transcription. External ABC scores work in every build.
+
+| YuE2 build | Command |
+| --- | --- |
+| Metal and covers (default) | `cargo build --release -p yue2` |
+| Metal without SheetSage2 | `cargo build --release -p yue2 --no-default-features --features metal` |
+| CPU and covers | `cargo build --release -p yue2 --no-default-features --features covers` |
+| CPU without SheetSage2 | `cargo build --release -p yue2 --no-default-features` |
+
+Use `cargo build --release -p sheetsage2 --no-default-features` for standalone CPU transcription. Use `-p` to build a single project. A workspace build selects SheetSage2 independently of YuE2's `covers` feature.
+
 ## Cover a recording
 
 The [reference cover workflow](https://github.com/multimodal-art-projection/YuE/blob/main/docs/covers.md) passes editable ABC between the models. Start by transcribing a recording you have permission to use.
@@ -33,7 +48,7 @@ Review `outputs/cover-score/score.abc`, the warnings in `result.json` and the ti
 
 For a fixed harmony, omit `--melody-only` during transcription and use `--cot full` during generation. Melody-only export retains both voices and the original chord predictions in the annotations. It omits chord symbols and chord-only splits in ABC and chord playback in MIDI.
 
-You can also run both models sequentially with one command. YuE2 saves the intermediate files under `transcription/` inside the output directory and releases the transcription model before loading the generator.
+With the `covers` feature, you can run both models sequentially with one command. YuE2 saves the intermediate files under `transcription/` inside the output directory and releases the transcription model before loading the generator.
 
 ```sh
 ./target/release/yue2 generate --request cover-request.json \
@@ -62,11 +77,10 @@ The model uses the checkpoint’s mel filter bank and normalization, ConvNeXt su
 
 ### Rust API
 
-Use the `sheetsage2` package on its own or through the re-export in `yue2`.
+Use the `sheetsage2` package on its own or through the re-export in `yue2`. The re-export and `SongRequest::with_transcription` require the `covers` feature.
 
 ```rust
-use sheetsage2::{ModelOptions, Options, Result, SheetSage2};
-use yue2::{json, protocol::SongRequest};
+use yue2::{json, protocol::SongRequest, sheetsage2::{ModelOptions, Options, Result, SheetSage2}};
 
 fn cover_request() -> Result<SongRequest> {
     let request = SongRequest::from_json(&json::read("cover-request.json")?)?;

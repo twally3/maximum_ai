@@ -1,7 +1,8 @@
 //! Shared FP32 matrix operations and tiled attention on Apple Metal and Accelerate.
 use crate::{Result, invalid};
+use std::cell::RefCell;
+#[cfg(feature = "metal")]
 use std::{
-    cell::RefCell,
     ffi::{CStr, c_char},
     sync::OnceLock,
 };
@@ -32,6 +33,9 @@ unsafe extern "C" {
     );
     fn vDSP_maxv(a: *const f32, stride: isize, c: *mut f32, n: usize);
     fn vDSP_sve(a: *const f32, stride: isize, c: *mut f32, n: usize);
+}
+#[cfg(feature = "metal")]
+unsafe extern "C" {
     fn maximum_metal_available() -> i32;
     fn maximum_metal_name() -> *const c_char;
     fn maximum_metal_attention(
@@ -64,6 +68,11 @@ unsafe extern "C" {
 thread_local! {
     static ACTIVATION_SCRATCH: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
+#[cfg(not(feature = "metal"))]
+pub fn metal_available() -> bool {
+    false
+}
+#[cfg(feature = "metal")]
 pub fn metal_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
@@ -72,13 +81,14 @@ pub fn metal_available() -> bool {
     })
 }
 pub fn backend_name() -> String {
+    #[cfg(feature = "metal")]
     if metal_available() {
         let name = unsafe { CStr::from_ptr(maximum_metal_name()) }.to_string_lossy();
-        format!("Metal MPS ({name}) + Accelerate")
-    } else {
-        "Accelerate CPU".into()
+        return format!("Metal MPS ({name}) + Accelerate");
     }
+    "Accelerate CPU".into()
 }
+#[cfg(feature = "metal")]
 pub fn gpu_attention(
     q: &Tensor,
     k: &Tensor,
@@ -333,7 +343,7 @@ fn gemm_impl(
     ldb: usize,
     ldc: usize,
     beta: f32,
-    use_metal: bool,
+    _use_metal: bool,
 ) {
     if m == 0 || n == 0 {
         return;
@@ -352,7 +362,8 @@ fn gemm_impl(
             }
     );
     assert!(c.len() >= (m - 1) * ldc + n);
-    if use_metal
+    #[cfg(feature = "metal")]
+    if _use_metal
         && m >= 32
         && m.saturating_mul(n).saturating_mul(k) >= 32_000_000
         && metal_available()

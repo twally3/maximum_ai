@@ -1,6 +1,6 @@
 //! Row-major FP32 compute with checkpoint-native BF16 rounding and Apple BLAS.
 use crate::{Result, checkpoint::Weight, invalid};
-#[cfg(test)]
+#[cfg(all(test, feature = "metal"))]
 mod attention_tests {
     use super::*;
 
@@ -226,6 +226,10 @@ unsafe extern "C" {
         y: *mut f32,
         inc_y: i32,
     );
+}
+
+#[cfg(feature = "metal")]
+unsafe extern "C" {
     fn yue2_metal_vector_default() -> i32;
     fn yue2_metal_vector(
         input: *const f32,
@@ -238,7 +242,6 @@ unsafe extern "C" {
         rows: usize,
         cols: usize,
     ) -> i32;
-    fn yue2_physical_memory() -> u64;
     fn yue2_metal_clear_weights();
     fn yue2_metal_release_model();
     fn yue2_metal_release_cache(cache: usize);
@@ -302,6 +305,7 @@ unsafe extern "C" {
         layer: usize,
     ) -> i32;
 }
+#[cfg(feature = "metal")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct GpuWeight {
@@ -312,6 +316,7 @@ pub(crate) struct GpuWeight {
     dtype: i32,
     rounded: i32,
 }
+#[cfg(feature = "metal")]
 #[repr(C)]
 pub(crate) struct GpuLayer {
     pub weights: [GpuWeight; 7],
@@ -319,6 +324,7 @@ pub(crate) struct GpuLayer {
     pub key: *const f32,
     pub value: *const f32,
 }
+#[cfg(feature = "metal")]
 pub(crate) fn gpu_stack(
     x: &Tensor,
     layers: &[GpuLayer],
@@ -378,6 +384,7 @@ pub(crate) fn gpu_stack(
     };
     (ok != 0).then_some(out)
 }
+#[cfg(feature = "metal")]
 pub(crate) fn gpu_ar_stack(
     x: &Tensor,
     layers: &[GpuLayer],
@@ -437,10 +444,41 @@ struct WeightCache {
     bytes: usize,
     budget: usize,
 }
+// The CPU cache needs a memory budget even when the Metal bridge is absent.
+fn physical_memory() -> usize {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            old: *mut c_void,
+            old_len: *mut usize,
+            new: *mut c_void,
+            new_len: usize,
+        ) -> c_int;
+    }
+    let mut bytes = 0u64;
+    let mut len = size_of::<u64>();
+    // hw.memsize returns a 64-bit byte count. A null new value makes this read-only.
+    let status = unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut bytes).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == 0 && len == size_of::<u64>() {
+        bytes as usize
+    } else {
+        0 // Disable caching when the system cannot supply a safe budget.
+    }
+}
+
 fn weight_cache() -> &'static Mutex<WeightCache> {
     static CACHE: OnceLock<Mutex<WeightCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let physical = unsafe { yue2_physical_memory() } as usize;
+        let physical = physical_memory();
         let gib = 1usize << 30;
         let automatic = if physical < 12 * gib {
             physical / 4
@@ -466,6 +504,7 @@ pub fn clear_weight_cache() {
     cache.values.clear();
     cache.bytes = 0;
 }
+#[cfg(feature = "metal")]
 pub fn clear_gpu_weight_cache() {
     if metal_available() {
         unsafe {
@@ -473,6 +512,7 @@ pub fn clear_gpu_weight_cache() {
         }
     }
 }
+#[cfg(feature = "metal")]
 pub(crate) fn release_gpu_model() {
     if metal_available() {
         unsafe {
@@ -480,6 +520,7 @@ pub(crate) fn release_gpu_model() {
         }
     }
 }
+#[cfg(feature = "metal")]
 pub(crate) fn release_gpu_cache(cache: usize) {
     if metal_available() {
         unsafe { yue2_metal_release_cache(cache) }
@@ -535,6 +576,7 @@ fn converted_weight(
 thread_local! {
     static WEIGHT_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
+#[cfg(feature = "metal")]
 fn vector_backend_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| match std::env::var("YUE2_AR").as_deref() {
@@ -543,6 +585,7 @@ fn vector_backend_enabled() -> bool {
         _ => unsafe { yue2_metal_vector_default() != 0 },
     })
 }
+#[cfg(feature = "metal")]
 pub(crate) fn gpu_cached_attention(
     q: &Tensor,
     k: &Tensor,
@@ -586,11 +629,12 @@ pub(crate) fn cached_linear_f32(
     rows: usize,
     outputs: usize,
     cols: usize,
-    id: usize,
+    _id: usize,
 ) {
     assert_eq!(input.len(), rows * cols);
     assert_eq!(weight.len(), outputs * cols);
     assert!(out.len() >= rows * outputs);
+    #[cfg(feature = "metal")]
     if rows >= 32
         && rows.saturating_mul(outputs).saturating_mul(cols) >= 32_000_000
         && metal_available()
@@ -599,7 +643,7 @@ pub(crate) fn cached_linear_f32(
             yue2_metal_linear(
                 input.as_ptr(),
                 weight.as_ptr().cast(),
-                id,
+                _id,
                 1,
                 0,
                 out.as_mut_ptr(),
@@ -638,6 +682,7 @@ impl Linear {
             vector_backend: 0,
         })
     }
+    #[cfg(feature = "metal")]
     pub(crate) fn gpu_weight(&self) -> Option<GpuWeight> {
         if self.bias.is_some() || !self.bf16 {
             return None;
@@ -690,6 +735,7 @@ impl Linear {
             x.rows.checked_mul(x.cols).expect("Tensor size overflow")
         );
         let mut y = Tensor::zeros(x.rows, out);
+        #[cfg(feature = "metal")]
         if self.vector_backend != 0
             && x.rows == 1
             && out.saturating_mul(input) >= 1_000_000
@@ -722,6 +768,7 @@ impl Linear {
                 }
             }
         }
+        #[cfg(feature = "metal")]
         if x.rows >= 32
             && x.rows.saturating_mul(out).saturating_mul(input) >= 32_000_000
             && metal_available()
@@ -868,6 +915,7 @@ impl Norm {
             bf16,
         }
     }
+    #[cfg(feature = "metal")]
     pub(crate) fn gpu_values(&self) -> *const f32 {
         self.weight.as_ptr()
     }

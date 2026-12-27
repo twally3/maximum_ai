@@ -219,6 +219,7 @@ struct Pathway {
     mlp_norm: Norm,
     mlp: Mlp,
 }
+#[cfg(feature = "metal")]
 impl Pathway {
     fn gpu_layer(&self, kv: &Kv) -> Option<tensor::GpuLayer> {
         Some(tensor::GpuLayer {
@@ -283,6 +284,7 @@ pub struct Cache {
     pub length: usize,
     pub capacity: usize,
 }
+#[cfg(feature = "metal")]
 impl Drop for Cache {
     fn drop(&mut self) {
         tensor::release_gpu_cache(self.id);
@@ -317,9 +319,10 @@ fn attention(
     v: &Tensor,
     c: &Config,
     causal_start: Option<usize>,
-    cache: Option<(usize, usize)>,
+    _cache: Option<(usize, usize)>,
 ) -> Tensor {
-    if let Some((cache, layer)) = cache {
+    #[cfg(feature = "metal")]
+    if let Some((cache, layer)) = _cache {
         if let Some(out) = tensor::gpu_cached_attention(
             q,
             k,
@@ -333,6 +336,7 @@ fn attention(
             return out;
         }
     }
+    #[cfg(feature = "metal")]
     if let Some(out) = tensor::gpu_attention(
         q,
         k,
@@ -411,6 +415,7 @@ pub struct Model {
 impl Drop for Model {
     fn drop(&mut self) {
         tensor::clear_weight_cache();
+        #[cfg(feature = "metal")]
         tensor::release_gpu_model();
     }
 }
@@ -530,6 +535,7 @@ impl Model {
         }
         let mut x = self.embed(ids)?;
         let rotary = Rotary::new(cache.length, ids.len(), &self.config);
+        #[cfg(feature = "metal")]
         if ids.len() == 1 {
             let layers: Option<Vec<_>> = self
                 .layers
@@ -649,39 +655,37 @@ impl Model {
         } else {
             cache.length
         };
-        let gpu_layers: Option<Vec<_>> = self
-            .layers
-            .iter()
-            .zip(&cache.layers)
-            .map(|(layer, kv)| layer.nar.gpu_layer(kv))
-            .collect();
-        if let Some(layers) = gpu_layers {
-            if let Some(hidden) = tensor::gpu_stack(
-                &x,
-                &layers,
-                c.num_attention_heads,
-                c.num_key_value_heads,
-                c.head_dim,
-                c.intermediate_size,
-                visible,
-                cache.id,
-                c.rms_norm_eps,
-                &rotary.cos,
-                &rotary.sin,
-            ) {
-                return self
-                    .llm2vae
-                    .apply(&self.final_norm.apply(&hidden).slice(1, n - 1));
+        #[cfg(feature = "metal")]
+        {
+            let gpu_layers: Option<Vec<_>> = self
+                .layers
+                .iter()
+                .zip(&cache.layers)
+                .map(|(layer, kv)| layer.nar.gpu_layer(kv))
+                .collect();
+            if let Some(layers) = gpu_layers {
+                if let Some(hidden) = tensor::gpu_stack(
+                    &x,
+                    &layers,
+                    c.num_attention_heads,
+                    c.num_key_value_heads,
+                    c.head_dim,
+                    c.intermediate_size,
+                    visible,
+                    cache.id,
+                    c.rms_norm_eps,
+                    &rotary.cos,
+                    &rotary.sin,
+                ) {
+                    return self
+                        .llm2vae
+                        .apply(&self.final_norm.apply(&hidden).slice(1, n - 1));
+                }
             }
         }
         for (layer, kv) in self.layers.iter().zip(&cache.layers) {
             let p = &layer.nar;
             let (q, k, v) = p.attention.qkv(&p.input_norm.apply(&x), rotary, c);
-            let visible = if nar_cond_end > 0 {
-                nar_cond_end.min(cache.length)
-            } else {
-                cache.length
-            };
             let mut key = kv.key.slice(0, visible);
             let mut value = kv.value.slice(0, visible);
             key.append(&k);
@@ -743,6 +747,7 @@ impl Model {
             self.hidden(&[protocol::MUSIC_END], cache)?;
         }
         tensor::clear_weight_cache();
+        #[cfg(feature = "metal")]
         tensor::clear_gpu_weight_cache();
         let dt = 1. / steps as f32;
         for (chunk_index, start) in (0..codec.len()).step_by(size).enumerate() {
@@ -764,6 +769,7 @@ impl Model {
                 );
                 ids.push(protocol::MUSIC_END);
                 let (cache, _) = self.prefill(&ids, ids.len(), false)?;
+                #[cfg(feature = "metal")]
                 tensor::clear_gpu_weight_cache();
                 cache
             };

@@ -61,6 +61,7 @@ pub struct SongRequest {
 }
 impl SongRequest {
     /// Supply the same external ABC and conditioning mode as the two-stage cover workflow.
+    #[cfg(feature = "covers")]
     pub fn with_transcription(mut self, source: &sheetsage2::Transcription) -> Result<Self> {
         if self.abc.is_some() {
             return Err(invalid("Request already contains an ABC score"));

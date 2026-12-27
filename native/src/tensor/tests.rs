@@ -77,6 +77,14 @@ fn vector_activations_match_scalar_values() {
     }
 }
 
+#[cfg(not(feature = "metal"))]
+#[test]
+fn cpu_build_uses_accelerate() {
+    assert!(!metal_available());
+    assert_eq!(backend_name(), "Accelerate CPU");
+}
+
+#[cfg(feature = "metal")]
 #[test]
 #[ignore = "requires a Metal device"]
 fn metal_gemm_matches_accelerate() {
@@ -111,6 +119,7 @@ fn metal_gemm_matches_accelerate() {
     }
 }
 
+#[cfg(feature = "metal")]
 #[test]
 #[ignore = "requires a Metal device"]
 fn tiled_attention_matches_scalar_reference() -> Result<()> {

@@ -1,4 +1,5 @@
 //! Native macOS inference for the released YuE2 AR/NAR music model.
+#[cfg(feature = "covers")]
 pub use sheetsage2;
 pub mod audio;
 use native::invalid;
