@@ -32,6 +32,37 @@ MPSGraph FP32 VAE. Each run started a new test process. Times are in seconds.
   loading and decoding. They exclude checkpoint verification, transcription
   and file export. The short runs do not predict full-song throughput.
 
+## Phase 9 comparison
+
+Revision `18bd6ea` ran on the same M3 Max with the same macOS version, Rust
+toolchain, release settings and four checkpoint revisions as phase 1. All
+nine runs passed. Times are in seconds. The change column compares the two
+displayed medians. A negative value means less elapsed time.
+
+| Workload | Run 1 | Run 2 | Run 3 | Median | Phase 1 median | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SheetSage2 transcription | 12.128 | 12.071 | 12.006 | 12.071 | 12.206 | -1.1% |
+| YuE2 generation, 64 frames | 4.204 | 4.228 | 4.235 | 4.228 | 4.457 | -5.1% |
+| YuE2 semantic stage, 64 frames | 2.760 | 2.758 | 2.766 | 2.760 | 2.883 | -4.3% |
+| YuE2 acoustic stage, 64 frames | 1.117 | 1.151 | 1.144 | 1.144 | 1.191 | -3.9% |
+| YuE2 VAE, 64 frames | 0.308 | 0.300 | 0.306 | 0.306 | 0.346 | -11.6% |
+| YuE2 generation in the one-frame cover test | 2.866 | 2.558 | 2.548 | 2.558 | 2.721 | -6.0% |
+
+No measured median increased. The 64-frame generation median fell by 0.229 s.
+Three runs per workload give a regression check. They do not establish the
+cause of a timing difference or predict full-song performance.
+
+All 54 default release tests and all 50 CPU-only release tests passed with
+`covers` enabled. Both suites included the reference transcription, two-window
+inference, direct cover and fixed-length generation tests. The timings above
+use the default Metal build.
+
+The standard tests passed for all four YuE2 feature combinations and both
+SheetSage2 builds. Inspection with `otool -L` confirmed that the CPU-only
+executables had no direct Metal dependencies. Only the Metal builds of YuE2
+linked MPSGraph. With `covers` disabled, the YuE2 dependency tree excluded
+SheetSage2.
+
 ## Reproduce
 
 Use the same local snapshots under `models/<owner>--<model>/<commit>/`.
@@ -58,4 +89,36 @@ done
 for run in 1 2 3; do
     cargo test --release --offline --locked -p yue2 --test inference -- --ignored --nocapture
 done
+```
+
+## Verify build features
+
+Run each package separately so that Cargo cannot enable a feature through
+another workspace member. These standard tests do not require checkpoints.
+
+```sh
+for package in checkpoints native sheetsage2 yue2; do
+    cargo test --offline --locked --all-targets -p "$package"
+done
+for package in native sheetsage2 yue2; do
+    cargo test --offline --locked --all-targets -p "$package" --no-default-features
+done
+for feature in metal covers; do
+    cargo test --offline --locked --all-targets -p yue2 --no-default-features --features "$feature"
+done
+```
+
+Also test both CPU-only model crates with Metal enabled in the shared crate.
+Each model must still reject an explicit Metal request.
+
+```sh
+cargo test --offline --locked --workspace --all-targets --no-default-features --features native/metal,yue2/covers
+```
+
+For inference, run the [default release suite](README.md#tests) and repeat
+with Metal disabled. Keep covers enabled to test both models together.
+
+```sh
+cargo test --offline --locked --release --workspace --all-targets \
+    --no-default-features --features yue2/covers -- --include-ignored --test-threads=1
 ```
