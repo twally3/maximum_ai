@@ -100,6 +100,7 @@ fn direct_cover_saves_both_stages() -> Result<()> {
     assert!(!score.trim().is_empty());
     assert_eq!(SymbolicPlan::load(&output)?.abc, Some(score));
     let result = json::read(output.join("result.json"))?;
+    eprintln!("YuE2 timing {}", json::stringify(result.get("timing")?));
     for name in [
         "audio.flac",
         "semantic.npy",

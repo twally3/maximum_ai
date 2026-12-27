@@ -253,3 +253,6 @@ pub fn read_mono(path: &Path, rate: u32, limit: Option<usize>) -> Result<Vec<f32
     unsafe { ExtAudioFileDispose(file) };
     result
 }
+
+#[cfg(test)]
+mod tests;

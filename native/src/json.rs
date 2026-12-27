@@ -380,3 +380,6 @@ impl Parser<'_> {
         Ok(String::from_utf8(out)?)
     }
 }
+
+#[cfg(test)]
+mod tests;

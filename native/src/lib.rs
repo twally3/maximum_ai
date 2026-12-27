@@ -7,3 +7,6 @@ pub fn invalid(message: impl Into<String>) -> Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into()).into()
 }
 pub mod audio;
+
+#[cfg(test)]
+mod test_dir;

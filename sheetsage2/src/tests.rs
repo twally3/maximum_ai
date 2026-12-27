@@ -241,7 +241,14 @@ fn cached_model() -> Result<SheetSage2> {
 fn python_reference_silence() -> Result<()> {
     // Greedy IDs from the upstream FP32 decoder on one second of zero PCM.
     let model = cached_model()?;
-    let result = model.transcribe_pcm(&vec![0.; RATE], &Options::default())?;
+    let samples = vec![0.; RATE];
+    let start = std::time::Instant::now();
+    let result = model.transcribe_pcm(&samples, &Options::default())?;
+    eprintln!(
+        "SheetSage2 on {} took {:.3?}",
+        yue_native::tensor::backend_name(),
+        start.elapsed()
+    );
     assert_eq!(
         result.windows[0].tokens,
         [

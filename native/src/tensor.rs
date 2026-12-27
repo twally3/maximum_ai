@@ -414,3 +414,6 @@ fn gemm_impl(
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

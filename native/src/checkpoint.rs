@@ -462,3 +462,6 @@ pub fn sha256_file(path: impl AsRef<Path>) -> Result<String> {
     }
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
+
+#[cfg(test)]
+mod tests;

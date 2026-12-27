@@ -87,7 +87,7 @@ cargo test --workspace --all-targets
 cargo test --release --workspace --all-targets -- --include-ignored --test-threads=1
 ```
 
-The second command requires the default pinned transcriber checkpoints in the workspace cache and a compatible Metal GPU. It includes a comparison with the Python FP32 decoder on one second of silence, an overlapping 325-second inference test and the YuE2 Metal tests.
+The first command runs without model weights. The second also runs the Metal, Core Audio and inference tests. It requires the four cached checkpoints listed in the [inference baseline](BASELINE.md), Core Audio and a compatible Metal GPU. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. The baseline includes commands to reproduce the stage timings.
 
 ## YuE2 generation
 
@@ -106,7 +106,7 @@ cargo run --release --example generate -- --abc-file yue2/examples/score-jazz.ab
 
 These are the four generation examples from the source repository, with the original input files. They retain `audio.flac` (lossless PCM24), `score.abc`, exact planner and semantic token arrays, `latent.npy`, configuration, timings, and checkpoint identities. Existing output directories are refused and truncation produces a nonzero exit status. WAV float output is available through `audio::save_wav`.
 
-Checkpoints download through macOS's `/usr/bin/curl` on first use, then reuse that commit offline. Supply local directories with `--model` and `--vae`, or select Hub commits with `--revision` and `--vae-revision`. The current local checkpoint cache contains YuE2-3B `c044757a011169583f363168348ae380946efff8` and YuE2-Vae `152733a19ad43aa67e367f9b5503ef8075bb5126`. Checkpoint weights and generated outputs are excluded from Git. Building requires Rust and Apple's Command Line Tools.
+Checkpoints download through macOS's `/usr/bin/curl` on first use, then reuse that commit offline. Supply local directories with `--model` and `--vae`, or select Hub commits with `--revision` and `--vae-revision`. See the [inference baseline](BASELINE.md) for the exact revisions used in testing. Checkpoint weights and generated outputs are excluded from Git. Building requires Rust and Apple's Command Line Tools.
 
 Export a composition before rendering, or reuse the exact saved token IDs:
 
