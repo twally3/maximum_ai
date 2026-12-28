@@ -1,0 +1,4 @@
+interface:
+  display_name: "Model Migration for maximum_ai"
+  short_description: "Port AI projects into the maximum_ai Rust workspace"
+  default_prompt: "Use $maximum-ai-migrate to inspect the source project and propose a migration into maximum_ai."
