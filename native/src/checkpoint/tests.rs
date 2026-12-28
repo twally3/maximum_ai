@@ -88,3 +88,25 @@ fn rejects_invalid_safetensors_before_exposing_views() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn fp32_slice_requires_an_aligned_fp32_mapping() -> Result<()> {
+    let dir = TestDir::new();
+    let mut header=r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"b":{"dtype":"BF16","shape":[1],"data_offsets":[4,6]},"c":{"dtype":"F32","shape":[1],"data_offsets":[6,10]}}"#.to_owned();
+    while header.len() % 4 != 0 {
+        header.push(' ');
+    }
+    write_shard(
+        &dir.0.join("model.safetensors"),
+        &header,
+        &[0, 0, 128, 63, 128, 63, 0, 0, 0, 64],
+    )?;
+    let weights = Weights::open(&dir.0)?;
+    let a = weights.tensor("a")?;
+    assert_eq!(a.as_f32_slice(), Some([1.0].as_slice()));
+    assert!(weights.tensor("b")?.as_f32_slice().is_none());
+    let c = weights.tensor("c")?;
+    assert_eq!(c.as_f32_slice(), None);
+    assert_eq!(c.values(), [2.0]);
+    Ok(())
+}

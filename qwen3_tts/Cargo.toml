@@ -1,0 +1,15 @@
+[package]
+name = "qwen3_tts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Qwen3-TTS speech synthesis and 12 Hz speech tokenization"
+
+[features]
+default = ["metal"]
+metal = ["native/metal"]
+
+[dependencies]
+checkpoints.workspace = true
+native.workspace = true

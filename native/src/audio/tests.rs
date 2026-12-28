@@ -37,3 +37,17 @@ fn flac_round_trip_across_block_boundary() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the macOS Core Audio codec service"]
+fn source_rate_preserves_rate_and_averages_channels() -> Result<()> {
+    let dir = TestDir::new();
+    let path = dir.0.join("stereo.flac");
+    let input = Tensor::from_vec(32769, 2, [0.5, -0.25].repeat(32769))?;
+    save_flac(&path, &input, 44100)?;
+    let (samples, rate) = read_mono_at_source_rate(&path)?;
+    assert_eq!(rate, 44100);
+    assert_eq!(samples.len(), 32769);
+    assert!(samples.iter().all(|v| (v - 0.125).abs() < 1e-6));
+    Ok(())
+}

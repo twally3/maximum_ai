@@ -1,39 +1,8 @@
 //! Frozen Qwen byte-pair tokenizer, using macOS ICU for Unicode and pretokenization.
 use crate::{Result, invalid, protocol::EOD};
-use std::{collections::HashMap, ffi::c_void, path::Path};
+use std::{collections::HashMap, path::Path};
 
-#[link(name = "icucore")]
-unsafe extern "C" {
-    fn unorm2_getNFCInstance(status: *mut i32) -> *const c_void;
-    fn unorm2_normalize(
-        norm: *const c_void,
-        source: *const u16,
-        length: i32,
-        dest: *mut u16,
-        capacity: i32,
-        status: *mut i32,
-    ) -> i32;
-    fn uregex_open(
-        pattern: *const u16,
-        length: i32,
-        flags: u32,
-        parse_error: *mut c_void,
-        status: *mut i32,
-    ) -> *mut c_void;
-    fn uregex_setText(regex: *mut c_void, text: *const u16, len: i32, status: *mut i32);
-    fn uregex_findNext(regex: *mut c_void, status: *mut i32) -> i8;
-    fn uregex_start(regex: *mut c_void, group: i32, status: *mut i32) -> i32;
-    fn uregex_end(regex: *mut c_void, group: i32, status: *mut i32) -> i32;
-    fn uregex_close(regex: *mut c_void);
-}
-struct Regex(*mut c_void);
-impl Drop for Regex {
-    fn drop(&mut self) {
-        unsafe {
-            uregex_close(self.0);
-        }
-    }
-}
+use native::icu::{Regex, normalize_nfc};
 pub struct Tokenizer {
     ranks: HashMap<Vec<u8>, usize>,
     bytes: Vec<Vec<u8>>,
@@ -71,81 +40,11 @@ impl Tokenizer {
         Ok(Self { ranks, bytes })
     }
     pub fn encode(&self, text: &str) -> Result<Vec<usize>> {
-        let input: Vec<u16> = text.encode_utf16().collect();
-        if input.len() > i32::MAX as usize {
-            return Err(invalid("Text exceeds ICU length limit"));
-        }
-        let mut status = 0;
-        let norm = unsafe { unorm2_getNFCInstance(&mut status) };
-        check(status)?;
-        let mut normalized = vec![0; input.len() * 2 + 16];
-        let needed = unsafe {
-            unorm2_normalize(
-                norm,
-                input.as_ptr(),
-                input.len() as i32,
-                normalized.as_mut_ptr(),
-                normalized.len() as i32,
-                &mut status,
-            )
-        };
-        if status == 15 {
-            normalized.resize(needed as usize, 0);
-            status = 0;
-            unsafe {
-                unorm2_normalize(
-                    norm,
-                    input.as_ptr(),
-                    input.len() as i32,
-                    normalized.as_mut_ptr(),
-                    normalized.len() as i32,
-                    &mut status,
-                );
-            }
-        }
-        check(status)?;
-        normalized.truncate(needed as usize);
-        let pattern:Vec<u16>=r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+".encode_utf16().collect();
-        status = 0;
-        let regex = Regex(unsafe {
-            uregex_open(
-                pattern.as_ptr(),
-                pattern.len() as i32,
-                0,
-                std::ptr::null_mut(),
-                &mut status,
-            )
-        });
-        check(status)?;
-        unsafe {
-            uregex_setText(
-                regex.0,
-                normalized.as_ptr(),
-                normalized.len() as i32,
-                &mut status,
-            );
-        }
-        check(status)?;
+        let pattern = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+        let regex = Regex::new(pattern)?;
         let mut result = Vec::new();
-        let mut previous = 0;
-        loop {
-            let found = unsafe { uregex_findNext(regex.0, &mut status) };
-            check(status)?;
-            if found == 0 {
-                break;
-            }
-            let a = unsafe { uregex_start(regex.0, 0, &mut status) } as usize;
-            let b = unsafe { uregex_end(regex.0, 0, &mut status) } as usize;
-            check(status)?;
-            if a != previous || b <= a {
-                return Err(invalid("Tokenizer pattern did not cover input"));
-            }
-            let s = String::from_utf16(&normalized[a..b])?;
-            self.bpe(s.as_bytes(), &mut result);
-            previous = b;
-        }
-        if previous != normalized.len() {
-            return Err(invalid("Tokenizer left unmatched text"));
+        for piece in regex.split_exact(&normalize_nfc(text)?)? {
+            self.bpe(piece.as_bytes(), &mut result);
         }
         Ok(result)
     }
@@ -185,13 +84,6 @@ impl Tokenizer {
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
-    }
-}
-fn check(status: i32) -> Result<()> {
-    if status > 0 {
-        Err(invalid(format!("macOS ICU error {status}")))
-    } else {
-        Ok(())
     }
 }
 fn special(id: usize) -> Option<String> {

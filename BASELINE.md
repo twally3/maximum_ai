@@ -97,10 +97,10 @@ Run each package separately so that Cargo cannot enable a feature through
 another workspace member. These standard tests do not require checkpoints.
 
 ```sh
-for package in checkpoints native sheetsage2 yue2; do
+for package in checkpoints native qwen3_tts sheetsage2 yue2; do
     cargo test --offline --locked --all-targets -p "$package"
 done
-for package in native sheetsage2 yue2; do
+for package in native qwen3_tts sheetsage2 yue2; do
     cargo test --offline --locked --all-targets -p "$package" --no-default-features
 done
 for feature in metal covers; do
@@ -108,7 +108,7 @@ for feature in metal covers; do
 done
 ```
 
-Also test both CPU-only model crates with Metal enabled in the shared crate.
+Also test all CPU-only model crates with Metal enabled in the shared crate.
 Each model must still reject an explicit Metal request.
 
 ```sh
@@ -116,9 +116,107 @@ cargo test --offline --locked --workspace --all-targets --no-default-features --
 ```
 
 For inference, run the [default release suite](README.md#tests) and repeat
-with Metal disabled. Keep covers enabled to test both models together.
+with Metal disabled. Keep covers enabled to test YuE2 and SheetSage2 together.
 
 ```sh
 cargo test --offline --locked --release --workspace --all-targets \
     --no-default-features --features yue2/covers -- --include-ignored --test-threads=1
 ```
+
+## Qwen3-TTS
+
+The source baseline used `qwen3_tts_rs` at `266a31a`. The comparison used
+the same M3 Max, release profile and toolchain as the music benchmarks.
+The [Qwen release definitions](qwen3_tts/src/releases.rs) pin the three
+1.7B speech models and one 12 Hz tokenizer. The original loader saw the
+same files in its expected directory layout through temporary links.
+Both runs used the same local files. No download time is included.
+
+The [inference tests](qwen3_tts/tests/inference.rs) exercise these workloads.
+
+- Base uses a one-second 16 kHz synthetic signal. It measures speaker and
+  prompt extraction, codec decoding, offline synthesis and streaming with
+  the same prompt. First audio is measured from the streaming call, after
+  model loading and prompt preparation. The callback collects samples in
+  memory. It does not play audio.
+- CustomVoice uses Ryan for the single request. The two-request batch uses
+  Ryan and Vivian with greedy sampling and no frame callback to exercise
+  batched generation.
+- VoiceDesign uses a short English instruction. The single-request tests
+  use seed 831001 and a 20-token limit. The reference runs produced 19
+  frames, or 36,480 mono samples at 24 kHz. These short runs measure
+  inference behavior and do not assess voice similarity or naturalness.
+
+For three independent runs with all four Qwen releases cached, run each
+test in a fresh process. Use the printed times in seconds. Add
+`--no-default-features` before `--test` for the CPU build.
+
+```sh
+for run in 1 2 3; do
+    for test in clone_and_stream custom_voice_and_batch voice_design; do
+        cargo test --release --offline --locked -p qwen3_tts --test inference "$test" -- --ignored --exact --nocapture
+    done
+done
+```
+
+### Migration results
+
+The Metal timings below are medians in seconds from three fresh processes
+per model and revision. Each process ran the operations in the order shown.
+The streaming test reused a loaded model after offline synthesis.
+
+| Operation | Original | Workspace |
+| --- | ---: | ---: |
+| Base load | 0.1131 | 1.9550 |
+| Prompt extraction | 0.0645 | 0.0674 |
+| Codec decode | 0.0817 | 0.0861 |
+| Offline clone | 0.9623 | 0.9712 |
+| First streaming callback | 0.4322 | 0.4443 |
+| Complete stream | 0.6316 | 0.6505 |
+| CustomVoice load | 0.1188 | 1.9480 |
+| CustomVoice synthesis | 1.0166 | 1.0255 |
+| CustomVoice batch of two | 0.6848 | 0.7018 |
+| VoiceDesign load | 0.1076 | 1.9447 |
+| VoiceDesign synthesis | 1.0339 | 1.0276 |
+
+The workspace loader checks the SHA-256 digests of the local model and
+tokenizer on each load. Loading took about 1.8 s longer with these checks.
+Reuse the loaded model for repeated requests. Offline cloning produced
+19.56 frames/s in the workspace and 19.74 frames/s in the original.
+For 1.52 s of audio, the respective real-time factors were 0.639 and 0.633.
+Streaming produced 29.21 and 30.08 frames/s, with factors of 0.428 and 0.416.
+
+The following medians use the peak process measurements from
+`/usr/bin/time -l` in GiB. They include all operations for each model.
+They do not isolate GPU allocations.
+
+| Model | Original footprint | Workspace footprint | Original maximum RSS | Workspace maximum RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Base | 4.359 | 4.344 | 7.409 | 7.412 |
+| CustomVoice | 4.022 | 3.993 | 6.932 | 6.922 |
+| VoiceDesign | 3.971 | 3.939 | 6.930 | 6.919 |
+
+The original and migrated implementations produced matching fingerprints
+for the tested text IDs, speech codes, speaker embedding and PCM samples
+on each backend. Streaming returned 23,040 and 13,440 samples. The CPU
+comparison used one correctness run per model and revision. Floating-point
+outputs can differ between CPU and Metal.
+
+### Workspace regression checks after adding Qwen3-TTS
+
+All 70 default release tests and all 65 CPU-only release tests passed,
+including the offline inference tests. The CPU run kept YuE2 covers enabled.
+The following Metal measurements repeat the phase 9 workloads in seconds.
+
+| Workload | Run 1 | Run 2 | Run 3 | Median | Phase 9 median | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SheetSage2 transcription | 12.047 | 12.013 | 12.097 | 12.047 | 12.071 | -0.2% |
+| YuE2 generation, 64 frames | 4.277 | 4.285 | 4.329 | 4.285 | 4.228 | +1.3% |
+| YuE2 semantic stage, 64 frames | 2.777 | 2.765 | 2.847 | 2.777 | 2.760 | +0.6% |
+| YuE2 acoustic stage, 64 frames | 1.163 | 1.166 | 1.151 | 1.163 | 1.144 | +1.6% |
+| YuE2 VAE, 64 frames | 0.309 | 0.327 | 0.304 | 0.309 | 0.306 | +1.1% |
+| YuE2 generation in the one-frame cover test | 2.856 | 2.598 | 2.731 | 2.731 | 2.558 | +6.8% |
+
+The one-frame cover median rose by 0.173 s. All three measurements fall
+within the phase 9 range of 2.548 to 2.866 s. Three runs cannot establish
+whether this difference persists.

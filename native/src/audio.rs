@@ -1,6 +1,7 @@
 use crate::{Result, invalid, tensor::Tensor};
 use std::{ffi::c_void, os::unix::ffi::OsStrExt, path::Path};
 #[repr(C)]
+#[derive(Default)]
 struct StreamDescription {
     rate: f64,
     format: u32,
@@ -49,6 +50,12 @@ unsafe extern "C" {
         layout: *const c_void,
         flags: u32,
         file: *mut *mut c_void,
+    ) -> i32;
+    fn ExtAudioFileGetProperty(
+        file: *mut c_void,
+        property: u32,
+        size: *mut u32,
+        data: *mut c_void,
     ) -> i32;
     fn ExtAudioFileSetProperty(
         file: *mut c_void,
@@ -186,6 +193,15 @@ pub fn save_flac(path: impl AsRef<Path>, audio: &Tensor, sample_rate: usize) -> 
 
 /// Core Audio decodes and converts to interleaved mono floating point PCM.
 pub fn read_mono(path: &Path, rate: u32, limit: Option<usize>) -> Result<Vec<f32>> {
+    Ok(decode_mono(path, Some(rate), limit)?.0)
+}
+
+/// Decode at the original rate and average channels before model-specific resampling.
+pub fn read_mono_at_source_rate(path: &Path) -> Result<(Vec<f32>, u32)> {
+    decode_mono(path, None, None)
+}
+
+fn decode_mono(path: &Path, rate: Option<u32>, limit: Option<usize>) -> Result<(Vec<f32>, u32)> {
     let path = path.canonicalize()?;
     let name = path.as_os_str().as_bytes();
     let url = unsafe {
@@ -204,14 +220,35 @@ pub fn read_mono(path: &Path, rate: u32, limit: Option<usize>) -> Result<Vec<f32
     unsafe { CFRelease(url) };
     audio_status(status, "open input")?;
     let result = (|| {
+        let (rate, channels) = if let Some(rate) = rate {
+            (rate as f64, 1)
+        } else {
+            let mut source = StreamDescription::default();
+            let mut size = size_of::<StreamDescription>() as u32;
+            audio_status(
+                unsafe {
+                    ExtAudioFileGetProperty(
+                        file,
+                        fourcc(b"ffmt"),
+                        &mut size,
+                        (&mut source as *mut StreamDescription).cast(),
+                    )
+                },
+                "read source format",
+            )?;
+            (source.rate, source.channels)
+        };
+        if rate as u32 == 0 || channels == 0 || channels > 65536 {
+            return Err(invalid("Invalid audio stream format"));
+        }
         let client = StreamDescription {
-            rate: rate as f64,
+            rate,
             format: fourcc(b"lpcm"),
             flags: 9,
-            bytes_per_packet: 4,
+            bytes_per_packet: 4 * channels,
             frames_per_packet: 1,
-            bytes_per_frame: 4,
-            channels: 1,
+            bytes_per_frame: 4 * channels,
+            channels,
             bits: 32,
             reserved: 0,
         };
@@ -230,12 +267,12 @@ pub fn read_mono(path: &Path, rate: u32, limit: Option<usize>) -> Result<Vec<f32
         let mut block = vec![0f32; 65536];
         let limit = limit.unwrap_or(usize::MAX);
         while samples.len() < limit {
-            let mut count = (limit - samples.len()).min(block.len()) as u32;
+            let mut count = (limit - samples.len()).min(block.len() / channels as usize) as u32;
             let mut list = AudioBufferList {
                 count: 1,
                 buffer: AudioBuffer {
-                    channels: 1,
-                    bytes: count * 4,
+                    channels,
+                    bytes: count * 4 * channels,
                     data: block.as_mut_ptr().cast(),
                 },
             };
@@ -246,9 +283,17 @@ pub fn read_mono(path: &Path, rate: u32, limit: Option<usize>) -> Result<Vec<f32
             if count == 0 {
                 break;
             }
-            samples.extend_from_slice(&block[..count as usize]);
+            if channels == 1 {
+                samples.extend_from_slice(&block[..count as usize]);
+            } else {
+                samples.extend(
+                    block[..count as usize * channels as usize]
+                        .chunks_exact(channels as usize)
+                        .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+                );
+            }
         }
-        Ok(samples)
+        Ok((samples, rate as u32))
     })();
     unsafe { ExtAudioFileDispose(file) };
     result

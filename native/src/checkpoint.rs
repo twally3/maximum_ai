@@ -88,6 +88,16 @@ impl Weight {
     pub fn raw_bytes(&self) -> &[u8] {
         &self.map.bytes()[self.offset..self.offset + self.len() * self.dtype.width()]
     }
+    /// Borrow aligned FP32 weights without copying the mapped tensor.
+    pub fn as_f32_slice(&self) -> Option<&[f32]> {
+        if self.dtype != DType::F32 || !cfg!(target_endian = "little") {
+            return None;
+        }
+        // The map is immutable and owned by this weight. Every bit pattern is a
+        // valid f32. Reject unaligned data instead of dropping partial values.
+        let (prefix, values, suffix) = unsafe { self.raw_bytes().align_to::<f32>() };
+        (prefix.is_empty() && suffix.is_empty()).then_some(values)
+    }
     pub fn copy_range(&self, start: usize, end: usize, out: &mut [f32]) {
         assert!(start <= end && end <= self.len() && out.len() == end - start);
         let bytes = &self.map.bytes()

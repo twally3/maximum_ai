@@ -9,5 +9,6 @@ pub fn invalid(message: impl Into<String>) -> Error {
 }
 pub mod audio;
 
+pub mod icu;
 #[cfg(test)]
 mod test_dir;

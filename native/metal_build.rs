@@ -1,7 +1,22 @@
 //! Shared by the macOS build scripts. Each crate owns its archive and shader library.
 use std::{env, fs, path::Path, process::Command};
 
+#[allow(dead_code)]
 pub fn compile(name: &str, shader: &str, sources: &[&str]) {
+    let out = env::var_os("OUT_DIR").unwrap();
+    let out = Path::new(&out);
+    println!("cargo:rerun-if-changed={shader}");
+    let source = fs::read_to_string(shader).unwrap();
+    fs::write(
+        out.join("shader.inc"),
+        format!("static const char *shader_source = {source:?};\n"),
+    )
+    .unwrap();
+
+    compile_archive(name, sources, "11.0");
+}
+
+pub fn compile_archive(name: &str, sources: &[&str], minimum: &str) {
     let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
         "aarch64" => "arm64",
         "x86_64" => "x86_64",
@@ -14,14 +29,7 @@ pub fn compile(name: &str, shader: &str, sources: &[&str]) {
         "cargo:rerun-if-changed={}",
         include.join("metal.h").display()
     );
-    println!("cargo:rerun-if-changed={shader}");
-    let source = fs::read_to_string(shader).unwrap();
-    fs::write(
-        out.join("shader.inc"),
-        format!("static const char *shader_source = {source:?};\n"),
-    )
-    .unwrap();
-
+    let deployment = format!("-mmacosx-version-min={minimum}");
     // Create a fresh archive so removed sources cannot survive incremental builds.
     let mut archive = Command::new("/usr/bin/libtool");
     archive
@@ -34,14 +42,7 @@ pub fn compile(name: &str, shader: &str, sources: &[&str]) {
             .with_extension("o");
         assert!(
             Command::new("/usr/bin/clang")
-                .args([
-                    "-arch",
-                    arch,
-                    "-mmacosx-version-min=11.0",
-                    "-O3",
-                    "-fobjc-arc",
-                    "-I"
-                ])
+                .args(["-arch", arch, &deployment, "-O3", "-fobjc-arc", "-I"])
                 .arg(&include)
                 .arg("-I")
                 .arg(out)
@@ -62,5 +63,5 @@ pub fn compile(name: &str, shader: &str, sources: &[&str]) {
     );
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static={name}");
-    println!("cargo:rustc-link-arg=-mmacosx-version-min=11.0");
+    println!("cargo:rustc-link-arg={deployment}");
 }

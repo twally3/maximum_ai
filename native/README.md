@@ -8,13 +8,14 @@ Shared macOS operations for the [maximum_ai workspace](../README.md). This libra
 | [runtime](src/runtime.rs) | Per-model backend and attention settings |
 | [checkpoint](src/checkpoint.rs) | Memory-mapped safetensors, shard lists, tensor shapes and FP32, FP16 and BF16 data |
 | [audio](src/audio.rs) | Core Audio decoding, mono resampling and FLAC output |
+| [icu](src/icu.rs) | NFC normalization and regular expression matching for YuE2 and Qwen3-TTS |
 | [json](src/json.rs) | Parsing, validation and serialization of JSON data |
 
 Use [checkpoints](../checkpoints/README.md) to resolve and verify a snapshot before you call `Weights::open`. The loader maps the files in the verified directory. A weight view keeps its mapping alive.
 
 ## Runtime settings
 
-Both model CLIs accept the following options. They default to `auto`.
+All three model CLIs accept `--backend`. YuE2 and SheetSage2 also accept `--attention`. Both options default to `auto`.
 
 | Option | Behavior |
 | --- | --- |
@@ -43,7 +44,7 @@ fn compute_for_model(requested: ComputeConfig) -> Result<ComputeConfig> {
 
 The [bridge interface](src/metal.h) exposes the device queue, reusable buffers, matrix operations and tiled attention. Hold the shared lock from encoding through completion when using scratch buffers or cached matrix kernels. Use separate buffer slots for values that must remain live together.
 
-Keep model-specific operations in the model crate. For example, [YuE2](../yue2/src/apple) builds its own transformer kernels and VAE graph. [SheetSage2](../sheetsage2/src/ops.rs) uses shared operations without linking MPSGraph.
+Keep model-specific operations in the model crate. For example, [YuE2](../yue2/src/apple) builds its own transformer kernels and VAE graph. [SheetSage2](../sheetsage2/src/ops.rs) uses shared operations without linking MPSGraph. [Qwen3-TTS](../qwen3_tts/src/apple) keeps its device buffers, command batching, codebook operations and sampling kernels local. It uses the shared Accelerate projections and reads audio at the original sample rate before resampling.
 
 ## Tests
 

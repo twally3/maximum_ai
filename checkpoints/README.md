@@ -10,8 +10,9 @@ Run the model CLI from the workspace root. A first run downloads model data and 
 | --- | --- | --- |
 | [YuE2](../yue2/README.md) | YuE2-3B and YuE2-Vae | [Transformer and decoder](../yue2/src/releases.rs) |
 | [SheetSage2](../sheetsage2/README.md) | SheetSage2 and MERT-v2-FullSong | [Adapter and parent](../sheetsage2/src/releases.rs) |
+| [Qwen3-TTS](../qwen3_tts/README.md) | Base, CustomVoice, VoiceDesign and Tokenizer-12Hz | [Speech models and tokenizer](../qwen3_tts/src/releases.rs) |
 
-The [inference baseline](../BASELINE.md#reproduce) lists the four default commits. Direct audio covers use all four. Standalone YuE2 decoding only needs the VAE.
+The [inference baseline](../BASELINE.md#reproduce) lists the four default music commits. Direct audio covers use all four. Standalone YuE2 decoding only needs the VAE. Qwen speech commands use one speech model and a shared tokenizer. Encoding and decoding need only the tokenizer.
 
 The cache stores each snapshot under `models/<owner>--<model>/<commit>/`. It stages downloads in a separate `.part` directory and resumes interrupted transfers. The resolver verifies files before publishing the snapshot. It checks cached weights again on each load.
 
@@ -27,6 +28,8 @@ Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag a
 
 | CLI | Checkpoint | Source option | Revision option |
 | --- | --- | --- | --- |
+| Qwen3-TTS | Speech model | `--model` | `--revision` |
+| Qwen3-TTS | Speech tokenizer | `--tokenizer` | `--tokenizer-revision` |
 | YuE2 | Transformer | `--model` | `--revision` |
 | YuE2 | Decoder | `--vae` | `--vae-revision` |
 | SheetSage2 | Adapter | `--model` | `--revision` |
