@@ -11,10 +11,11 @@ Run the model CLI from the workspace root. A first run downloads model data and 
 | [YuE2](../yue2/README.md) | YuE2-3B and YuE2-Vae | [Transformer and decoder](../yue2/src/releases.rs) |
 | [SheetSage2](../sheetsage2/README.md) | SheetSage2 and MERT-v2-FullSong | [Adapter and parent](../sheetsage2/src/releases.rs) |
 | [Qwen3-TTS](../qwen3_tts/README.md) | Base, CustomVoice, VoiceDesign and Tokenizer-12Hz | [Speech models and tokenizer](../qwen3_tts/src/releases.rs) |
+| [Parakeet](../parakeet/README.md) | TDT 0.6B v3 Q8_0 GGUF | [Speech recognizer](../parakeet/src/releases.rs) |
 
 The [inference baseline](../BASELINE.md#reproduce) lists the four default music commits. Direct audio covers use all four. Standalone YuE2 decoding only needs the VAE. Qwen speech commands use one speech model and a shared tokenizer. Encoding and decoding need only the tokenizer.
 
-The cache stores each snapshot under `models/<owner>--<model>/<commit>/`. It stages downloads in a separate `.part` directory and resumes interrupted transfers. The resolver verifies files before publishing the snapshot. It checks cached weights again on each load.
+The cache stores default snapshots under `models/<owner>--<model>/<commit>/`. A different GGUF filename uses `<commit>--<filename>` so multiple files at one revision can coexist. It stages downloads in a separate `.part` directory and resumes interrupted transfers. The resolver verifies files before publishing the snapshot. It checks cached weights again on each load.
 
 To prevent downloads, pass `--local-files-only` to the model CLI. For example, after caching both YuE2 checkpoints, run
 
@@ -28,6 +29,7 @@ Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag a
 
 | CLI | Checkpoint | Source option | Revision option |
 | --- | --- | --- | --- |
+| Parakeet | Speech recognizer | `--model` | `--revision` |
 | Qwen3-TTS | Speech model | `--model` | `--revision` |
 | Qwen3-TTS | Speech tokenizer | `--tokenizer` | `--tokenizer-revision` |
 | YuE2 | Transformer | `--model` | `--revision` |
@@ -40,6 +42,12 @@ Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag a
 Specify an `owner/model` ID or a directory under the workspace's `models/`. Default IDs select pinned commits. Other IDs default to `main`. Named revisions reuse the commit saved under `refs/`. Specify a commit to select another version. For local directories, an explicit revision must match `revision.txt`.
 
 ## Verify files
+
+A release that lists a single `.gguf` file stores the configuration and vocabulary inside that file. The resolver selects only that weight file, even when the Hub also offers safetensors or a shard index. The snapshot records its size and digest under `files` and sets `config_sha256` to null.
+
+Parakeet accepts `--gguf NAME.gguf` to select one file in an alternate release. Use a filename without directory components. A Hub ID such as `acme/my-model.gguf` is distinct from a local path such as `models/export/my-model.gguf`. The Rust API `Cache::resolve_gguf` returns the verified file path.
+
+For GGUF downloads, the resolver uses the release pin or saves the Hub LFS digest for offline verification. When neither is available, a trusted manifest must cover the selected file. Entries for other files do not participate in GGUF verification. Safetensors manifests still need to cover the exact shard set.
 
 The model project specifies the default commit and required SHA-256 digests. A local manifest cannot override a release pin. The SheetSage2 adapter also specifies its parent's revision and weight digest.
 

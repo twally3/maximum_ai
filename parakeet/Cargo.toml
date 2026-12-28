@@ -1,0 +1,15 @@
+[package]
+name = "parakeet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Offline speech recognition with NVIDIA Parakeet TDT 0.6B v3"
+
+[features]
+default = ["metal"]
+metal = ["native/metal"]
+
+[dependencies]
+checkpoints.workspace = true
+native.workspace = true

@@ -1,5 +1,5 @@
 [workspace]
-members = ["checkpoints", "native", "qwen3_tts", "sheetsage2", "yue2"]
+members = ["checkpoints", "native", "parakeet", "qwen3_tts", "sheetsage2", "yue2"]
 resolver = "3"
 
 [workspace.package]

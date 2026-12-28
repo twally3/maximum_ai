@@ -7,6 +7,7 @@ Run AI models locally on macOS with Rust. The workspace uses the Rust standard l
 | [YuE2](yue2/README.md) | Generate a song, edit a score, [cover a recording](yue2/README.md#cover-a-recording) or decode saved latents. |
 | [SheetSage2](sheetsage2/README.md) | Transcribe audio to ABC, MIDI and timed annotations. |
 | [Qwen3-TTS](qwen3_tts/README.md) | Generate or stream speech, clone a voice and encode or decode speech tokens. |
+| [Parakeet](parakeet/README.md) | Transcribe speech to text with word timestamps. |
 | [checkpoints](checkpoints/README.md) | Download, cache and verify Hugging Face checkpoints. |
 | [native](native/README.md) | Use shared tensor operations, safetensors, JSON, Core Audio, Accelerate and Metal. |
 
@@ -20,6 +21,7 @@ cargo build --workspace --release --locked
 cargo run --release -p yue2 -- --help
 cargo run --release -p sheetsage2 -- --help
 cargo run --release -p qwen3_tts -- --help
+cargo run --release -p parakeet -- --help
 ```
 
 The build and help commands do not download weights. On first use, each model downloads its [pinned checkpoints](checkpoints/README.md) to `models/`. Use `--local-files-only` to run offline. Give each run a new output path under `outputs/`. Git ignores both directories.
@@ -41,6 +43,17 @@ cargo run --release -p qwen3_tts -- custom-voice --speaker Ryan --text "Welcome 
 
 Listen to `outputs/speech/audio.wav`. See [Qwen3-TTS](qwen3_tts/README.md) for voice design, cloning, playback and codec examples.
 
+### Transcribe speech
+
+Use a 16 kHz mono WAV (PCM16 or float32). To transcribe the speech generated above, convert it first.
+
+```sh
+afconvert -f WAVE -d LEI16@16000 -c 1 outputs/speech/audio.wav outputs/speech-16k.wav
+cargo run --release -p parakeet -- outputs/speech-16k.wav --word-times
+```
+
+[Parakeet](parakeet/README.md) prints text to stdout and word timings to stderr.
+
 ## Build features
 
 The model projects enable `metal` by default. They use Metal on supported devices and Accelerate for CPU operations. To use the CPU for one run, pass `--backend cpu` after `--`. To exclude Metal at build time, use `--no-default-features`. Both builds require macOS.
@@ -55,7 +68,7 @@ Run the standard tests without model weights or network access.
 cargo test --offline --locked --workspace --all-targets
 ```
 
-The full suite also exercises Metal, Core Audio and inference. It needs the four [music checkpoints](BASELINE.md#reproduce), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings) and a compatible Metal GPU. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
+The full suite also exercises Metal, Core Audio and inference. It needs the four [music checkpoints](BASELINE.md#reproduce), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
 
 ```sh
 cargo test --offline --locked --release --workspace --all-targets -- --include-ignored --test-threads=1

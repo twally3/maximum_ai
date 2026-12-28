@@ -14,6 +14,14 @@ name = "native"
 version = "0.1.0"
 
 [[package]]
+name = "parakeet"
+version = "0.1.0"
+dependencies = [
+ "checkpoints",
+ "native",
+]
+
+[[package]]
 name = "qwen3_tts"
 version = "0.1.0"
 dependencies = [

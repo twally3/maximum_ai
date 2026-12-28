@@ -1,11 +1,9 @@
 use crate::{
-    Cache, Snapshot, Spec, component, read_marker, reject_link,
+    Cache, Selection, Snapshot, component, read_marker, reject_link,
     verify::{self, INDEX, MANIFEST},
 };
 use native::{
-    Result,
-    checkpoint::weight_files,
-    invalid,
+    Result, invalid,
     json::{self, Value},
 };
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
@@ -31,16 +29,43 @@ fn curl() -> Command {
     command
 }
 
-fn cached(directory: &Path, spec: &Spec, id: &str, commit: &str) -> Result<Snapshot> {
+fn cached(directory: &Path, selection: Selection<'_>, id: &str, commit: &str) -> Result<Snapshot> {
     if read_marker(&directory.join("revision.txt"))?.as_deref() != Some(commit) {
         return Err(invalid(format!(
             "Invalid revision.txt for {id} at {commit}"
         )));
     }
-    verify::snapshot(spec, directory, id == spec.id && commit == spec.revision)
+    let spec = selection.spec;
+    verify::snapshot(
+        selection,
+        directory,
+        id == spec.id && commit == spec.revision,
+    )
 }
 
-pub(crate) fn resolve(cache: &Cache, spec: &Spec, id: &str, revision: &str) -> Result<Snapshot> {
+pub(crate) fn resolve(
+    cache: &Cache,
+    selection: Selection<'_>,
+    id: &str,
+    revision: &str,
+) -> Result<Snapshot> {
+    let spec = selection.spec;
+    // Keep independently selected files from the same commit in separate
+    // snapshots, including their staging directories and offline manifests.
+    let snapshot_name = |commit: &str| -> Result<String> {
+        if let Some(name) = selection.gguf
+            && Some(name) != spec.gguf()
+        {
+            if id == spec.id && commit == spec.revision {
+                return Err(invalid(
+                    "The pinned release requires its original GGUF filename",
+                ));
+            }
+            Ok(format!("{commit}--{name}"))
+        } else {
+            Ok(commit.to_owned())
+        }
+    };
     let (owner, model) = id
         .split_once('/')
         .ok_or_else(|| invalid("Expected an owner/model Hub ID"))?;
@@ -66,10 +91,10 @@ pub(crate) fn resolve(cache: &Cache, spec: &Spec, id: &str, revision: &str) -> R
         if !commit_id(&commit) {
             return Err(invalid(format!("Invalid cached revision for {id}")));
         }
-        let directory = repo.join(&commit);
+        let directory = repo.join(snapshot_name(&commit)?);
         reject_link(&directory)?;
         if directory.exists() {
-            return cached(&directory, spec, id, &commit);
+            return cached(&directory, selection, id, &commit);
         }
     }
     if cache.local_files_only {
@@ -102,17 +127,18 @@ pub(crate) fn resolve(cache: &Cache, spec: &Spec, id: &str, revision: &str) -> R
         .write(true)
         .open(lock)?;
     lock.lock()?;
-    let directory = repo.join(commit);
+    let key = snapshot_name(commit)?;
+    let directory = repo.join(&key);
     reject_link(&directory)?;
     let snapshot = if directory.exists() {
-        cached(&directory, spec, id, commit)?
+        cached(&directory, selection, id, commit)?
     } else {
         let pinned = id == spec.id && commit == spec.revision;
         // Keep incomplete files out of the cache namespace, even after interruption.
-        let stage = repo.join(format!(".{commit}.part"));
+        let stage = repo.join(format!(".{key}.part"));
         reject_link(&stage)?;
         fs::create_dir_all(&stage)?;
-        let mut snapshot = download(spec, id, commit, &metadata, &stage, pinned)?;
+        let mut snapshot = download(selection, id, commit, &metadata, &stage, pinned)?;
         let marker = stage.join("revision.txt");
         reject_link(&marker)?;
         fs::write(marker, format!("{commit}\n"))?;
@@ -131,13 +157,14 @@ pub(crate) fn resolve(cache: &Cache, spec: &Spec, id: &str, revision: &str) -> R
 }
 
 fn download(
-    spec: &Spec,
+    selection: Selection<'_>,
     id: &str,
     commit: &str,
     metadata: &Value,
     stage: &Path,
     pinned: bool,
 ) -> Result<Snapshot> {
+    let spec = selection.spec;
     let mut remote = BTreeMap::new();
     for item in metadata.get("siblings")?.array()? {
         let name = item.get("rfilename")?.string()?;
@@ -175,12 +202,18 @@ fn download(
         }
         Ok(())
     };
-    for &(name, _) in spec.files {
-        if !name.ends_with(".safetensors") && (pinned || !spec.optional.contains(&name)) {
-            fetch(name)?;
+    if selection.gguf.is_none() {
+        for &(name, _) in spec.files {
+            if !name.ends_with(".safetensors") && (pinned || !spec.optional.contains(&name)) {
+                fetch(name)?;
+            }
+        }
+        reject_link(&stage.join(INDEX))?;
+        if remote.contains_key(INDEX) {
+            fetch(INDEX)?;
         }
     }
-    for name in [INDEX, MANIFEST, "LICENSE", "THIRD_PARTY_NOTICES.md"]
+    for name in ["LICENSE", "THIRD_PARTY_NOTICES.md"]
         .into_iter()
         .chain(spec.optional.iter().copied())
     {
@@ -188,9 +221,9 @@ fn download(
             fetch(name)?;
         }
     }
-    reject_link(&stage.join(INDEX))?;
+
     let mut lfs = BTreeMap::new();
-    for name in weight_files(stage)? {
+    for name in selection.weight_files(stage)? {
         let file = remote
             .get(name.as_str())
             .ok_or_else(|| invalid(format!("Missing {id}/{name}")))?;
@@ -205,8 +238,13 @@ fn download(
         }
         fetch(&name)?;
     }
-    // Preserve upstream digests for offline use when no manifest ships with the model.
-    if !pinned && !remote.contains_key(MANIFEST) && !lfs.is_empty() {
+    // A GGUF pin or its Hub LFS record is sufficient. A repository-wide
+    // manifest may refer to a different format entirely.
+    let use_manifest =
+        remote.contains_key(MANIFEST) && (selection.gguf.is_none() || (!pinned && lfs.is_empty()));
+    if use_manifest {
+        fetch(MANIFEST)?;
+    } else if !pinned && !lfs.is_empty() {
         let path = stage.join(MANIFEST);
         reject_link(&path)?;
         fs::write(
@@ -214,7 +252,7 @@ fn download(
             json::stringify(&json::object([("files", Value::Object(lfs.clone()))])),
         )?;
     }
-    let snapshot = verify::snapshot(spec, stage, pinned)?;
+    let snapshot = verify::snapshot(selection, stage, pinned)?;
     for (name, info) in lfs {
         snapshot.require_weight(&name, info.get("sha256")?.string()?)?;
     }
@@ -224,7 +262,10 @@ fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{ABC, REV, SPEC, fixture};
+    use crate::{
+        Spec,
+        tests::{ABC, REV, SPEC, fixture},
+    };
 
     #[test]
     fn completed_transfer_uses_hub_digests_without_a_manifest() -> Result<()> {
@@ -239,13 +280,108 @@ mod tests {
             {{"rfilename":"unrelated.safetensors","size":12}}
         ]}}"#
         ))?;
-        let result = download(&SPEC, "test/other", REV, &metadata, &stage, false)?;
+        let load = || {
+            download(
+                SPEC.selection(),
+                "test/other",
+                REV,
+                &metadata,
+                &stage,
+                false,
+            )
+        };
+        let result = load()?;
         result.require_weight("model.safetensors", ABC)?;
         assert!(stage.join(MANIFEST).exists());
         assert!(!stage.join("modeling.py").exists());
         assert!(!stage.join("unrelated.safetensors").exists());
         fs::write(stage.join("model.safetensors"), "bad")?;
-        assert!(download(&SPEC, "test/other", REV, &metadata, &stage, false).is_err());
+        assert!(load().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_uses_only_the_selected_weights_and_rechecks_the_pin() -> Result<()> {
+        let (_temp, cache, path) = fixture()?;
+        let spec = Spec {
+            files: &[("speech.gguf", ABC)],
+            ..SPEC
+        };
+        let file = path.join("speech.gguf");
+        fs::remove_file(path.join("config.json"))?;
+        fs::remove_file(path.join("model.safetensors"))?;
+        fs::write(&file, "abc")?;
+        let metadata = json::parse(&format!(
+            r#"{{"siblings":[
+            {{"rfilename":"speech.gguf","size":3,"lfs":{{"size":3,"sha256":"{ABC}"}}}},
+            {{"rfilename":"weights_manifest.json"}},
+            {{"rfilename":"model.safetensors.index.json","size":32}},
+            {{"rfilename":"model.safetensors","size":5}},
+            {{"rfilename":"other.gguf","size":8}}
+        ]}}"#
+        ))?;
+        let snapshot = download(spec.selection(), spec.id, REV, &metadata, &path, true)?;
+        assert!(!path.join(MANIFEST).exists());
+        assert_eq!(snapshot.identity().get("config_sha256")?, &Value::Null);
+        snapshot.require_weight("speech.gguf", ABC)?;
+        let cached = || cache.resolve(&spec, Path::new(spec.id), None);
+        // A previously cached, unrelated manifest must not override the pin.
+        fs::write(
+            path.join(MANIFEST),
+            r#"{"filename":"model.safetensors","bytes":5,"sha256":"other"}"#,
+        )?;
+        cached()?.require_weight("speech.gguf", ABC)?;
+        fs::write(&file, "bad")?;
+        assert!(cached().is_err());
+        let sha = crate::sha256_file(&file)?;
+        fs::write(
+            path.join(MANIFEST),
+            format!(r#"{{"filename":"speech.gguf","bytes":3,"sha256":"{sha}"}}"#),
+        )?;
+        assert!(cached().is_err());
+        fs::remove_file(&file)?;
+        assert!(cached().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn alternate_gguf_preserves_lfs_digest_over_unrelated_hub_manifest() -> Result<()> {
+        let (_temp, cache, _) = fixture()?;
+        let spec = Spec {
+            files: &[("speech.gguf", ABC)],
+            ..SPEC
+        };
+        let id = "acme/my-model.gguf";
+        let name = "alternate.gguf";
+        let stage = cache
+            .root
+            .join("acme--my-model.gguf")
+            .join(format!("{REV}--{name}"));
+        fs::create_dir_all(&stage)?;
+        fs::write(stage.join("revision.txt"), REV)?;
+        fs::write(stage.join(name), "abc")?;
+        let metadata = json::parse(&format!(
+            r#"{{"siblings":[
+            {{"rfilename":"{name}","size":3,"lfs":{{"size":3,"sha256":"{ABC}"}}}},
+            {{"rfilename":"weights_manifest.json"}}
+        ]}}"#
+        ))?;
+        let selection = Selection {
+            spec: &spec,
+            gguf: Some(name),
+        };
+        let snapshot = download(selection, id, REV, &metadata, &stage, false)?;
+        snapshot.require_weight(name, ABC)?;
+        assert!(stage.join(MANIFEST).exists());
+        let cached = || cache.resolve_gguf(&spec, Path::new(id), Some(REV), Some(name));
+        assert_eq!(cached()?, stage.join(name));
+        assert!(
+            cache
+                .resolve_gguf(&spec, Path::new(id), Some(REV), None)
+                .is_err()
+        );
+        fs::write(stage.join(name), "bad")?;
+        assert!(cached().is_err());
         Ok(())
     }
 }

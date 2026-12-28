@@ -20,9 +20,45 @@ pub struct Spec {
     pub optional: &'static [&'static str],
 }
 
+impl Spec {
+    fn selection(&self) -> Selection<'_> {
+        Selection {
+            spec: self,
+            gguf: self.gguf(),
+        }
+    }
+
+    // A standalone GGUF embeds its configuration, vocabulary and tensor directory.
+    // Select the format from the release, never from untrusted directory contents.
+    fn gguf(&self) -> Option<&'static str> {
+        match self.files {
+            [(name, _)] if name.ends_with(".gguf") => Some(name),
+            _ => None,
+        }
+    }
+}
+
+// The release supplies the trust policy. An alternate GGUF filename selects
+// one file from a different export without rewriting the release pins.
+#[derive(Clone, Copy)]
+struct Selection<'a> {
+    spec: &'a Spec,
+    gguf: Option<&'a str>,
+}
+
+impl Selection<'_> {
+    fn weight_files(&self, directory: &Path) -> Result<Vec<String>> {
+        if let Some(name) = self.gguf {
+            Ok(vec![name.to_owned()])
+        } else {
+            native::checkpoint::weight_files(directory)
+        }
+    }
+}
+
 pub struct Snapshot {
     directory: PathBuf,
-    /// Verified weight sizes and digests, plus the configuration digest.
+    /// Verified weight sizes and digests, plus the configuration digest when separate.
     identity: Value,
 }
 
@@ -75,19 +111,69 @@ impl Cache {
     }
 
     pub fn resolve(&self, spec: &Spec, model: &Path, revision: Option<&str>) -> Result<Snapshot> {
+        self.resolve_selected(spec.selection(), model, revision)
+    }
+
+    /// Resolve one GGUF, returning the exact verified file. A Hub ID may
+    /// itself end in .gguf, so only split a filename from a local path.
+    pub fn resolve_gguf(
+        &self,
+        spec: &Spec,
+        model: &Path,
+        revision: Option<&str>,
+        filename: Option<&str>,
+    ) -> Result<PathBuf> {
+        let default = spec
+            .gguf()
+            .ok_or_else(|| invalid("Expected a standalone GGUF release"))?;
+        let local = self.local_path(model)?;
+        let (source, name) = if let Some(path) = local.as_ref()
+            && !path.is_dir()
+            && path.extension().is_some_and(|ext| ext == "gguf")
+        {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| invalid("Expected a UTF-8 GGUF filename"))?;
+            if filename.is_some_and(|requested| requested != name) {
+                return Err(invalid("GGUF filename conflicts with the local file path"));
+            }
+            (path.parent().unwrap(), name)
+        } else {
+            (model, filename.unwrap_or(default))
+        };
+        if !component(name) || !name.ends_with(".gguf") {
+            return Err(invalid("Expected a single .gguf filename"));
+        }
+        let selection = Selection {
+            spec,
+            gguf: Some(name),
+        };
+        let snapshot = self.resolve_selected(selection, source, revision)?;
+        Ok(snapshot.path().join(name))
+    }
+
+    fn local_path(&self, model: &Path) -> Result<Option<PathBuf>> {
+        if model.starts_with("models") {
+            Ok(Some(self.root.join(model.strip_prefix("models")?)))
+        } else if model.is_absolute() || model.starts_with(".") || model.exists() {
+            Ok(Some(model.to_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn resolve_selected(
+        &self,
+        selection: Selection<'_>,
+        model: &Path,
+        revision: Option<&str>,
+    ) -> Result<Snapshot> {
+        let spec = selection.spec;
         if spec.files.iter().any(|(name, _)| !component(name)) {
             return Err(invalid("Invalid release filename"));
         }
-        let local = if model.starts_with("models") {
-            self.root.join(model.strip_prefix("models")?)
-        } else {
-            model.to_owned()
-        };
-        if model.is_absolute()
-            || model.starts_with("models")
-            || model.starts_with(".")
-            || model.is_dir()
-        {
+        if let Some(local) = self.local_path(model)? {
             let directory = local.canonicalize().map_err(|e| {
                 invalid(format!("Cannot open checkpoint {} ({e})", local.display()))
             })?;
@@ -116,13 +202,17 @@ impl Cache {
             if directory == official && saved.as_deref() != Some(spec.revision) {
                 return Err(invalid("Missing or mismatched checkpoint revision.txt"));
             }
-            return verify::snapshot(spec, &directory, saved.as_deref() == Some(spec.revision));
+            return verify::snapshot(
+                selection,
+                &directory,
+                saved.as_deref() == Some(spec.revision),
+            );
         }
         let id = model
             .to_str()
             .ok_or_else(|| invalid("Model identifier must be UTF-8"))?;
         let revision = revision.unwrap_or(if id == spec.id { spec.revision } else { "main" });
-        hub::resolve(self, spec, id, revision)
+        hub::resolve(self, selection, id, revision)
     }
 }
 

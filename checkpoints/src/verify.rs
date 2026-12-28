@@ -1,8 +1,6 @@
-use crate::{Snapshot, Spec, reject_link, sha256_file};
+use crate::{Selection, Snapshot, Spec, reject_link, sha256_file};
 use native::{
-    Result,
-    checkpoint::weight_files,
-    invalid,
+    Result, invalid,
     json::{self, Value},
 };
 use std::{collections::BTreeMap, path::Path};
@@ -27,8 +25,15 @@ fn digest(path: &Path, expected: Option<&str>) -> Result<String> {
     Ok(actual)
 }
 
-pub(crate) fn snapshot(spec: &Spec, directory: &Path, pinned: bool) -> Result<Snapshot> {
-    let pins: BTreeMap<_, _> = spec.files.iter().copied().collect();
+fn configuration(
+    spec: &Spec,
+    directory: &Path,
+    pinned: bool,
+    pins: &BTreeMap<&str, &str>,
+) -> Result<Value> {
+    if spec.gguf().is_some() {
+        return Ok(Value::Null);
+    }
     let config = directory.join("config.json");
     let config_sha = digest(
         &config,
@@ -55,7 +60,18 @@ pub(crate) fn snapshot(spec: &Spec, directory: &Path, pinned: bool) -> Result<Sn
     if pinned && index.exists() && !pins.contains_key(INDEX) {
         return Err(invalid("Unexpected shard index in pinned checkpoint"));
     }
-    let names = weight_files(directory)?;
+    Ok(config_sha.into())
+}
+
+pub(crate) fn snapshot(
+    selection: Selection<'_>,
+    directory: &Path,
+    pinned: bool,
+) -> Result<Snapshot> {
+    let spec = selection.spec;
+    let pins: BTreeMap<_, _> = spec.files.iter().copied().collect();
+    let config_sha = configuration(spec, directory, pinned, &pins)?;
+    let names = selection.weight_files(directory)?;
     let manifest = directory.join(MANIFEST);
     reject_link(&manifest)?;
     let entries = if manifest.exists() {
@@ -66,12 +82,19 @@ pub(crate) fn snapshot(spec: &Spec, directory: &Path, pinned: bool) -> Result<Sn
         } else {
             BTreeMap::from([(value.get("filename")?.string()?.to_owned(), value)])
         };
-        if entries.len() != names.len() || names.iter().any(|name| !entries.contains_key(name)) {
-            return Err(invalid(
-                "Weight manifest does not match the safetensors files",
-            ));
+        if let Some(name) = selection.gguf {
+            // Mixed exports may describe only safetensors, or multiple GGUFs.
+            // Without a matching entry the pin below is still mandatory.
+            entries.contains_key(name).then_some(entries)
+        } else {
+            if entries.len() != names.len() || names.iter().any(|name| !entries.contains_key(name))
+            {
+                return Err(invalid(
+                    "Weight manifest does not match the safetensors files",
+                ));
+            }
+            Some(entries)
         }
-        Some(entries)
     } else {
         None
     };
@@ -116,7 +139,7 @@ pub(crate) fn snapshot(spec: &Spec, directory: &Path, pinned: bool) -> Result<Sn
         directory: directory.to_owned(),
         identity: json::object([
             ("files", Value::Object(files)),
-            ("config_sha256", config_sha.into()),
+            ("config_sha256", config_sha),
         ]),
     })
 }

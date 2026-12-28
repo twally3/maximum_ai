@@ -151,7 +151,8 @@ impl Weight {
         Ok(())
     }
 }
-fn half_to_float(h: u16) -> f32 {
+/// Decode an IEEE 754 binary16 value from checkpoint bits.
+pub fn half_to_float(h: u16) -> f32 {
     let sign = ((h as u32) & 0x8000) << 16;
     let e = ((h >> 10) & 31) as i32;
     let m = (h & 1023) as u32;

@@ -97,10 +97,10 @@ Run each package separately so that Cargo cannot enable a feature through
 another workspace member. These standard tests do not require checkpoints.
 
 ```sh
-for package in checkpoints native qwen3_tts sheetsage2 yue2; do
+for package in checkpoints native parakeet qwen3_tts sheetsage2 yue2; do
     cargo test --offline --locked --all-targets -p "$package"
 done
-for package in native qwen3_tts sheetsage2 yue2; do
+for package in native parakeet qwen3_tts sheetsage2 yue2; do
     cargo test --offline --locked --all-targets -p "$package" --no-default-features
 done
 for feature in metal covers; do
@@ -220,3 +220,105 @@ The following Metal measurements repeat the phase 9 workloads in seconds.
 The one-frame cover median rose by 0.173 s. All three measurements fall
 within the phase 9 range of 2.548 to 2.866 s. Three runs cannot establish
 whether this difference persists.
+
+## Parakeet
+
+Compared `parakeet_rs` at `8a80f56bbe6a814595e974e230a933df98cf95c0`
+with the workspace port on Apple M3 Max, macOS 27.3.1, rustc 1.100.1.
+Both used release builds and the [same NVIDIA Q8_0 GGUF](parakeet/src/releases.rs)
+at `541d1f99c6b0c3cd0b11a95167540bb8edefd82b`. Decoding is greedy with no
+random seed. The CPU path uses Accelerate, and the Metal path uses MPS for
+the encoder. Both use the packed CPU predictor and joint decoder.
+
+The [test fixture](parakeet/tests/fixtures/welcome.wav) contains 1.36 seconds
+of Qwen3-TTS Ryan speech, “Welcome to the library.” The original recording
+was converted to 16 kHz mono PCM16 with `afconvert -f WAVE -d LEI16@16000 -c 1`.
+The fixture retains those samples in a minimal WAV header. Its SHA-256 is
+`1571a2a5fd79979cbf34cf3a0583e4fa52ba1eb9d755055a73add71eb76e90be`.
+Expected token IDs are `499 292 7880 1901 366 506 503 2146 4323 7883` and
+word intervals are `0–480 480–640 640–720 720–1360` ms.
+
+### Speech across segment boundaries
+
+The original implementation and initial port both dropped the last 33 of
+300 repetitions. The first window ended near 363.15 seconds. Reusing its
+predictor produced no tokens from the second window. There was no pending
+duration skip. Starting fresh on the same encoder output recovered 330 tokens.
+In a separate test with two voices, a cut during speech also caused the
+carried predictor to skip “at the station before boarding” and resume at
+the next sentence. Retrying only completely blank windows would miss that case.
+
+The decoder now starts each independently encoded window with a fresh
+predictor. The [inference tests](parakeet/tests/inference.rs) check the full
+transcript, IDs, word count and final timestamp with the published
+5,000-frame limit. The two-window input lasts 408 seconds.
+
+| Measurement | Original and initial port | Corrected port |
+| --- | ---: | ---: |
+| Sentences | 267 | 300 |
+| Words | 1,068 | 1,200 |
+| Tokens | 2,670 | 3,000 |
+| Last word end | 363.12 s | 407.945 s |
+
+### Timestamp drift
+
+Each window starts at its absolute sample offset. Rounding the length of
+each window up to full encoder frames previously shifted later words.
+The three-window regression repeats the fixture 610 times (829.600 s).
+It checks 610 sentences, 2,440 words and 6,100 token IDs.
+
+| Measurement | Cumulative frames | Absolute samples |
+| --- | ---: | ---: |
+| Third window start | 729.120 s | 728.991 s |
+| Last word end | 829.680 s | 829.551 s |
+
+The third window starts at sample 11,663,858 (728.991125 s). The test also
+transcribes that slice independently and checks the text and both endpoints
+of all 296 words after adding 728,991 ms. The standalone final word ends at
+100.560 s. These checks run on CPU and Metal.
+
+### Varied speech
+
+A manual check used a 406.56-second recording made by repeating three passages
+33 times. The first was the fixture. The next two were English Qwen3-TTS
+CustomVoice clips with seed 831001.
+
+- Ryan, 5.28 s — “The train leaves at five. Please pick up your tickets at the station before boarding.”
+- Vivian, 5.68 s — “Tomorrow morning we will walk across the bridge. Remember to bring a jacket and a map.”
+
+Both original backends skipped “Welcome to the library. The train leaves at
+five.” near 382 seconds. Both corrected backends returned identical text
+with all 1,155 words in order when compared to the script ignoring case and
+punctuation. The boundary between “to” and “the” fell at 284.00 s on CPU
+and 284.08 s on Metal, as in the source. The Metal boundary between “jacket”
+and “and” moved from 393.520 s to 393.440 s after the predictor reset and
+to 393.385 s after anchoring word times to the window's starting sample.
+
+### Initial migration timings
+
+The benchmark used the six-copy WAV (8.16 s, no gaps). These times in
+milliseconds show the median and range across three fresh processes with
+`--runs 4`. First inference uses run 1 of each process. Warm inference
+pools runs 2 through 4 across processes. Loading includes cached verification
+in the workspace. The source opens the GGUF directly. Inference includes
+feature extraction, encoding and decoding, excluding WAV input and printing.
+Neither timing includes downloads.
+
+| Stage | Original CPU | Workspace CPU | Original Metal | Workspace Metal |
+| --- | ---: | ---: | ---: | ---: |
+| Load | 260 (260–270) | 538 (534–539) | 450 (450–500) | 745 (711–747) |
+| First inference | 205.87 (204.53–206.20) | 202.15 (199.38–202.89) | 131.26 (121.36–131.42) | 130.56 (128.55–132.39) |
+| Warm inference | 190.05 (188.42–191.73) | 189.57 (188.03–190.48) | 82.96 (82.14–83.60) | 83.35 (82.61–84.61) |
+
+A separate release helper that only resolved the cached snapshot took
+0.28, 0.27 and 0.27 seconds of wall time including process startup. These
+timings predate the boundary fix and cover a single encoder window.
+
+To compare implementations, use the same WAV and cached GGUF. Run each
+command three times, then repeat with `--backend metal` and `--gpu 0`.
+
+```sh
+weights=models/nvidia--parakeet-tdt-0.6b-v3/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.q8_0.gguf
+cargo run --release --offline --locked -p parakeet -- audio.wav --backend cpu --local-files-only --runs 4
+cargo run --release --offline --locked --manifest-path ../parakeet_rs/Cargo.toml -- "$weights" audio.wav --gpu -1 --runs 4
+```

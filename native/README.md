@@ -15,7 +15,7 @@ Use [checkpoints](../checkpoints/README.md) to resolve and verify a snapshot bef
 
 ## Runtime settings
 
-All three model CLIs accept `--backend`. YuE2 and SheetSage2 also accept `--attention`. Both options default to `auto`.
+All model CLIs accept `--backend`. YuE2 and SheetSage2 also accept `--attention`. Both options default to `auto`.
 
 | Option | Behavior |
 | --- | --- |
@@ -45,6 +45,8 @@ fn compute_for_model(requested: ComputeConfig) -> Result<ComputeConfig> {
 The [bridge interface](src/metal.h) exposes the device queue, reusable buffers, matrix operations and tiled attention. Hold the shared lock from encoding through completion when using scratch buffers or cached matrix kernels. Use separate buffer slots for values that must remain live together.
 
 Keep model-specific operations in the model crate. For example, [YuE2](../yue2/src/apple) builds its own transformer kernels and VAE graph. [SheetSage2](../sheetsage2/src/ops.rs) uses shared operations without linking MPSGraph. [Qwen3-TTS](../qwen3_tts/src/apple) keeps its device buffers, command batching, codebook operations and sampling kernels local. It uses the shared Accelerate projections and reads audio at the original sample rate before resampling.
+
+[Parakeet](../parakeet/README.md) uses shared Accelerate matrix multiplication and FP16 decoding. Its GGUF loader, strict WAV input, Q8 arithmetic and full-pass Metal encoder stay with the model.
 
 ## Tests
 

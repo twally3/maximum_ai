@@ -59,3 +59,16 @@ identify Apache 2.0 as the license. Weights are downloaded separately.
 - [Qwen3-TTS-12Hz-1.7B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base/tree/fd4b254389122332181a7c3db7f27e918eec64e3)
 - [Qwen3-TTS-12Hz-1.7B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/tree/0c0e3051f131929182e2c023b9537f8b1c68adfe)
 - [Qwen3-TTS-12Hz-1.7B-VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign/tree/5ecdb67327fd37bb2e042aab12ff7391903235d3)
+
+## Parakeet
+
+The [Parakeet crate](parakeet/README.md) incorporates `parakeet_rs` at
+`8a80f56bbe6a814595e974e230a933df98cf95c0`. The GGUF schema and inference
+algorithms follow [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp)
+(Copyright 2026 NVIDIA CORPORATION & AFFILIATES, Apache 2.0). Portions of
+FastConformer derive from [parakeet.cpp](https://github.com/jason-ni/parakeet.cpp)
+(Copyright 2025 Jason Ni, MIT). See the retained [license](parakeet/LICENSE)
+and [notice including the MIT terms](parakeet/NOTICE).
+
+NVIDIA's [Parakeet TDT 0.6B v3 weights](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/tree/541d1f99c6b0c3cd0b11a95167540bb8edefd82b)
+are downloaded separately under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

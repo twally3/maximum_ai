@@ -196,3 +196,68 @@ fn unexpected_index_cannot_redirect_pinned_weights() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn local_gguf_selection_uses_only_the_matching_manifest_entry() -> Result<()> {
+    let (_temp, cache, _) = fixture()?;
+    let spec = Spec {
+        files: &[("default.gguf", ABC)],
+        ..SPEC
+    };
+    let export = cache.root.join("mixed.gguf");
+    fs::create_dir(&export)?;
+    let file = export.join("alternate.gguf");
+    fs::write(&file, "abc")?;
+    let from_dir = || cache.resolve_gguf(&spec, &export, None, Some("alternate.gguf"));
+    let from_file = || {
+        cache.resolve_gguf(
+            &spec,
+            Path::new("models/mixed.gguf/alternate.gguf"),
+            None,
+            None,
+        )
+    };
+    assert!(from_dir().is_err());
+    let manifest = export.join(verify::MANIFEST);
+    fs::write(
+        &manifest,
+        r#"{"files":{"model.safetensors":{"bytes":3,"sha256":"other"}}}"#,
+    )?;
+    assert!(from_file().is_err());
+    fs::write(
+        &manifest,
+        format!(
+            r#"{{"files":{{
+        "model.safetensors":{{"bytes":3,"sha256":"other"}},
+        "alternate.gguf":{{"bytes":3,"sha256":"{ABC}"}}
+    }}}}"#
+        ),
+    )?;
+    assert_eq!(from_file()?, file);
+    assert_eq!(from_dir()?, file);
+    assert!(
+        cache
+            .resolve_gguf(&spec, &file, None, Some("default.gguf"))
+            .is_err()
+    );
+    for name in [
+        "../alternate.gguf",
+        "/alternate.gguf",
+        "code.py",
+        "folder/a.gguf",
+    ] {
+        assert!(
+            cache
+                .resolve_gguf(&spec, &export, None, Some(name))
+                .is_err()
+        );
+    }
+    fs::write(&file, "bad")?;
+    assert!(from_file().is_err());
+    assert!(
+        cache
+            .resolve_gguf(&spec, Path::new(spec.id), None, Some("alternate.gguf"))
+            .is_err()
+    );
+    Ok(())
+}
