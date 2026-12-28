@@ -322,3 +322,24 @@ weights=models/nvidia--parakeet-tdt-0.6b-v3/541d1f99c6b0c3cd0b11a95167540bb8edef
 cargo run --release --offline --locked -p parakeet -- audio.wav --backend cpu --local-files-only --runs 4
 cargo run --release --offline --locked --manifest-path ../parakeet_rs/Cargo.toml -- "$weights" audio.wav --gpu -1 --runs 4
 ```
+
+### Metal encoder memory
+
+Compared workspace commit `2a31bdd` with a build that frees each CPU encoder
+layer after uploading it to Metal. Both used the same M3 Max, cached GGUF,
+six-copy fixture and release settings described above. The table shows
+medians across three fresh processes per build and backend.
+
+| Measurement | Metal before | Metal after | CPU before | CPU after |
+| --- | ---: | ---: | ---: | ---: |
+| Footprint after loading (GiB) | 4.96 | 3.09 | 2.68 | 2.68 |
+| Peak through loading (GiB) | 4.96 | 3.20 | 2.68 | 2.69 |
+| Peak through four transcriptions (GiB) | 5.19 | 3.32 | 2.77 | 2.77 |
+| Load time (ms) | 787 | 795 | 553 | 572 |
+| Warm inference (ms) | 84.37 | 83.91 | 194.57 | 194.80 |
+
+The measurement helper called macOS `proc_pid_rusage` with `RUSAGE_INFO_V4`
+after `Parakeet::from_options` and each call to `transcribe`. Footprint uses
+`ri_phys_footprint` and peak uses `ri_lifetime_max_phys_footprint` for the
+whole process. Warm timings pool runs 2 through 4. Text, token IDs and
+timestamps matched the prior build on each backend across all runs.

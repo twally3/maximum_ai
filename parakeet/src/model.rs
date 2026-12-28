@@ -10,9 +10,6 @@ use std::{
 };
 #[cfg(feature = "metal")]
 mod gpu;
-#[cfg(feature = "metal")]
-use crate::Backend;
-use native::runtime::ComputeConfig;
 
 #[derive(Debug, Clone)]
 pub struct Token {
@@ -641,57 +638,52 @@ impl Predictor {
 
 /// A reusable full-utterance recognizer. Model weights are loaded once; decoder state resets for every call.
 pub struct Parakeet {
-    #[cfg(feature = "metal")]
-    gpu: Option<gpu::GpuEncoder>,
+    encoder: Encoder,
     fe: Features,
-    subsampling: Subsampling,
-    layers: Vec<Layer>,
     pe: Vec<f32>,
-    position_cache: Mutex<Option<PositionCache>>,
     d: usize,
     max_frames: usize,
     xscaling: bool,
     predictor: Predictor,
-    enc_projection: Linear,
     joint: Linear,
     vocab: Vec<String>,
     blank: usize,
     durations: Vec<usize>,
     max_symbols: usize,
 }
+
+enum Encoder {
+    Cpu(CpuEncoder),
+    #[cfg(feature = "metal")]
+    Metal(gpu::GpuEncoder),
+}
+
+struct CpuEncoder {
+    subsampling: Subsampling,
+    layers: Vec<Layer>,
+    enc_projection: Linear,
+    position_cache: Mutex<Option<PositionCache>>,
+}
+
 #[derive(Clone)]
 struct PositionCache {
     frames: usize,
     projected: Arc<Vec<Vec<f32>>>,
 }
 impl Parakeet {
-    pub(crate) fn from_verified_file(
-        path: &std::path::Path,
-        compute: ComputeConfig,
-    ) -> Result<Self> {
-        let mut g = Gguf::load(path)?;
-        let model = Self::from_gguf(&mut g)?;
-        #[cfg(feature = "metal")]
-        if compute.metal_enabled() {
-            match gpu::GpuEncoder::new(&model) {
-                Ok(gpu) => {
-                    return Ok(Self {
-                        gpu: Some(gpu),
-                        ..model
-                    });
-                }
-                Err(e) if compute.backend == Backend::Auto => {
-                    eprintln!("[parakeet] Metal unavailable ({e}), using Accelerate CPU")
-                }
-                Err(e) => return Err(e),
-            }
+    #[cfg(feature = "metal")]
+    pub(crate) fn into_metal(self) -> Result<Self> {
+        match self.encoder {
+            Encoder::Cpu(cpu) => Ok(Self {
+                encoder: Encoder::Metal(gpu::GpuEncoder::new(cpu)?),
+                ..self
+            }),
+            Encoder::Metal(_) => Ok(self),
         }
-        #[cfg(not(feature = "metal"))]
-        debug_assert_eq!(compute, ComputeConfig::CPU);
-        Ok(model)
     }
 
-    fn from_gguf(g: &mut Gguf) -> Result<Self> {
+    pub(crate) fn from_verified_file(path: &std::path::Path) -> Result<Self> {
+        let g = &mut Gguf::load(path)?;
         let d = g.get("asr.encoder.d_model")?.integer()?;
         let ff = g.get("asr.encoder.d_ff")?.integer()?;
         let n = g.get("asr.encoder.n_layers")?.integer()?;
@@ -765,18 +757,18 @@ impl Parakeet {
             vocab_size + durations.len(),
         )?;
         Ok(Self {
-            #[cfg(feature = "metal")]
-            gpu: None,
+            encoder: Encoder::Cpu(CpuEncoder {
+                subsampling,
+                layers,
+                enc_projection,
+                position_cache: Mutex::new(None),
+            }),
             fe,
-            subsampling,
-            layers,
             pe: pe.data,
-            position_cache: Mutex::new(None),
             d,
             max_frames,
             xscaling,
             predictor,
-            enc_projection,
             joint,
             vocab,
             blank,
@@ -785,11 +777,11 @@ impl Parakeet {
         })
     }
     pub fn backend_name(&self) -> String {
-        #[cfg(feature = "metal")]
-        if let Some(gpu) = &self.gpu {
-            return format!("Metal ({})", gpu.name());
+        match &self.encoder {
+            Encoder::Cpu(_) => "Accelerate CPU".into(),
+            #[cfg(feature = "metal")]
+            Encoder::Metal(gpu) => format!("Metal ({})", gpu.name()),
         }
-        "Accelerate CPU".into()
     }
     pub fn sample_rate(&self) -> usize {
         self.fe.sample_rate
@@ -828,62 +820,11 @@ impl Parakeet {
         let frames = (mel.len() / self.fe.mels).div_ceil(8);
         let pe_start = (self.max_frames - frames) * self.d;
         let pe = &self.pe[pe_start..pe_start + (2 * frames - 1) * self.d];
-        #[cfg(feature = "metal")]
-        if let Some(gpu) = &self.gpu {
-            return gpu.forward(&mel, pe, self.xscaling);
+        match &self.encoder {
+            Encoder::Cpu(cpu) => cpu.forward(mel, pe, frames, self.xscaling),
+            #[cfg(feature = "metal")]
+            Encoder::Metal(gpu) => gpu.forward(&mel, pe, self.xscaling),
         }
-        let positions = self.positions(frames, pe)?;
-        let mut x = self.subsampling.forward(mel);
-        if self.xscaling {
-            for v in &mut x {
-                *v *= (self.d as f32).sqrt();
-            }
-        }
-        let verbose = std::env::var_os("PARAKEET_TIMING").is_some();
-        for (i, layer) in self.layers.iter().enumerate() {
-            let layer_start = Instant::now();
-            let projected = positions.as_ref().map(|cache| {
-                let offset = (cache.frames - frames) * self.d;
-                &cache.projected[i][offset..offset + (2 * frames - 1) * self.d]
-            });
-            layer.forward(&mut x, pe, projected);
-            if verbose {
-                eprintln!(
-                    "encoder layer {i}: {:.2} ms",
-                    layer_start.elapsed().as_secs_f64() * 1000.0
-                );
-            }
-        }
-        Ok(self.enc_projection.forward(&x))
-    }
-    // Position projections depend on relative offsets alone, never on audio.
-    // A cached larger window also serves shorter utterances; keep it bounded
-    // to 256 MiB so long recordings do not grow the resident weight footprint.
-    fn positions(&self, frames: usize, pe: &[f32]) -> Result<Option<PositionCache>> {
-        let mut cache = self
-            .position_cache
-            .lock()
-            .map_err(|_| invalid("position cache lock poisoned"))?;
-        if let Some(existing) = &*cache
-            && existing.frames >= frames
-            && (2 * existing.frames - 1 < 32) == (2 * frames - 1 < 32)
-        {
-            return Ok(Some(existing.clone()));
-        }
-        if (2 * frames - 1) * self.d * self.layers.len() * 4 > 256 * 1024 * 1024 {
-            return Ok(None);
-        }
-        let projected = self
-            .layers
-            .iter()
-            .map(|l| l.attention.pos.forward(pe))
-            .collect();
-        let next = PositionCache {
-            frames,
-            projected: Arc::new(projected),
-        };
-        *cache = Some(next.clone());
-        Ok(Some(next))
     }
     fn decode(&self, enc: &[f32]) -> Vec<Token> {
         let mut tokens = Vec::new();
@@ -934,6 +875,71 @@ impl Parakeet {
             }
         }
         tokens
+    }
+}
+
+impl CpuEncoder {
+    fn forward(
+        &self,
+        mel: Vec<f32>,
+        pe: &[f32],
+        frames: usize,
+        xscaling: bool,
+    ) -> Result<Vec<f32>> {
+        let d = self.enc_projection.input;
+        let positions = self.positions(frames, pe)?;
+        let mut x = self.subsampling.forward(mel);
+        if xscaling {
+            for v in &mut x {
+                *v *= (d as f32).sqrt();
+            }
+        }
+        let verbose = std::env::var_os("PARAKEET_TIMING").is_some();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let layer_start = Instant::now();
+            let projected = positions.as_ref().map(|cache| {
+                let offset = (cache.frames - frames) * d;
+                &cache.projected[i][offset..offset + (2 * frames - 1) * d]
+            });
+            layer.forward(&mut x, pe, projected);
+            if verbose {
+                eprintln!(
+                    "encoder layer {i}: {:.2} ms",
+                    layer_start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        Ok(self.enc_projection.forward(&x))
+    }
+    // Position projections depend on relative offsets alone, never on audio.
+    // A cached larger window also serves shorter utterances; keep it bounded
+    // to 256 MiB so long recordings do not grow the resident weight footprint.
+    fn positions(&self, frames: usize, pe: &[f32]) -> Result<Option<PositionCache>> {
+        let d = self.enc_projection.input;
+        let mut cache = self
+            .position_cache
+            .lock()
+            .map_err(|_| invalid("position cache lock poisoned"))?;
+        if let Some(existing) = &*cache
+            && existing.frames >= frames
+            && (2 * existing.frames - 1 < 32) == (2 * frames - 1 < 32)
+        {
+            return Ok(Some(existing.clone()));
+        }
+        if (2 * frames - 1) * d * self.layers.len() * 4 > 256 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let projected = self
+            .layers
+            .iter()
+            .map(|l| l.attention.pos.forward(pe))
+            .collect();
+        let next = PositionCache {
+            frames,
+            projected: Arc::new(projected),
+        };
+        *cache = Some(next.clone());
+        Ok(Some(next))
     }
 }
 

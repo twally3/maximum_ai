@@ -58,13 +58,30 @@ impl Parakeet {
         }
         .resolve(cfg!(feature = "metal"))?;
         let cache = checkpoints::Cache::workspace(options.local_files_only)?;
-        let path = cache.resolve_gguf(
-            &releases::TDT_V3,
-            &options.model,
-            options.revision.as_deref(),
-            options.gguf.as_deref(),
-        )?;
-        Self::from_verified_file(&path, compute)
+        let load_cpu = || {
+            let path = cache.resolve_gguf(
+                &releases::TDT_V3,
+                &options.model,
+                options.revision.as_deref(),
+                options.gguf.as_deref(),
+            )?;
+            Self::from_verified_file(&path)
+        };
+        let model = load_cpu()?;
+        #[cfg(feature = "metal")]
+        if compute.metal_enabled() {
+            return match model.into_metal() {
+                Err(e) if compute.backend == Backend::Auto => {
+                    // A partial upload has already released some CPU layers.
+                    eprintln!("[parakeet] Metal unavailable ({e}), reloading on Accelerate CPU");
+                    load_cpu()
+                }
+                result => result,
+            };
+        }
+        #[cfg(not(feature = "metal"))]
+        debug_assert_eq!(compute, ComputeConfig::CPU);
+        Ok(model)
     }
 }
 

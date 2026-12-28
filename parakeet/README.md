@@ -29,7 +29,9 @@ cargo run --release -p parakeet --example transcribe_file -- outputs/speech-16k.
 ```
 
 The encoder uses Metal and Metal Performance Shaders when available.
-`--backend auto` falls back to Accelerate if Metal initialization fails.
+Each encoder layer releases its CPU weights after upload. If Metal
+initialization or upload fails, `--backend auto` verifies the cached checkpoint
+again and reloads the encoder for Accelerate.
 `--backend metal` requires Metal. `--backend cpu` forces Accelerate.
 The legacy `--gpu 0` and `--gpu -1` select Metal and CPU respectively.
 Build with `cargo build --release -p parakeet --no-default-features` to

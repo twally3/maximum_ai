@@ -1,4 +1,4 @@
-use super::{Linear, Norm, Parakeet};
+use super::{CpuEncoder, Linear, Norm};
 use crate::{
     Result,
     metal::{Buffer, Command, Matrix, Metal, Pool},
@@ -127,11 +127,16 @@ pub(super) struct GpuEncoder {
     mels: usize,
 }
 impl GpuEncoder {
-    pub fn new(model: &Parakeet) -> Result<Self> {
+    pub fn new(cpu: CpuEncoder) -> Result<Self> {
         let _pool = Pool::new();
         let m = Metal::new()?;
-        let mut layers = Vec::new();
-        for l in &model.layers {
+        let ff = cpu.layers[0].ff1.first.output;
+        let heads = cpu.layers[0].attention.heads;
+        let kernel = cpu.layers[0].conv.kernel;
+        let mut layers = Vec::with_capacity(cpu.layers.len());
+        // Upload owns its buffers. Consume each layer so its FP32 vectors
+        // are freed before allocating the next layer's Metal buffers.
+        for l in cpu.layers {
             layers.push(GLayer {
                 norm_ff1: GNorm::new(&m, &l.ff1.norm)?,
                 ff11: GLinear::new(&m, &l.ff1.first)?,
@@ -158,7 +163,7 @@ impl GpuEncoder {
                 half_input: l.conv.half_input,
             });
         }
-        let conv = model
+        let conv = cpu
             .subsampling
             .conv
             .iter()
@@ -175,8 +180,8 @@ impl GpuEncoder {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let pre_projection = GLinear::new(&m, &model.subsampling.projection)?;
-        let enc_projection = GLinear::new(&m, &model.enc_projection)?;
+        let pre_projection = GLinear::new(&m, &cpu.subsampling.projection)?;
+        let enc_projection = GLinear::new(&m, &cpu.enc_projection)?;
         let dummy = m.upload(&[0.0])?;
         Ok(Self {
             m,
@@ -185,11 +190,11 @@ impl GpuEncoder {
             pre_projection,
             enc_projection,
             dummy,
-            d: model.d,
-            ff: model.layers[0].ff1.first.output,
-            heads: model.layers[0].attention.heads,
-            kernel: model.layers[0].conv.kernel,
-            mels: model.fe.mels,
+            d: cpu.enc_projection.input,
+            ff,
+            heads,
+            kernel,
+            mels: cpu.subsampling.mels,
         })
     }
     pub fn name(&self) -> String {
