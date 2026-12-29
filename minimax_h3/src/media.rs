@@ -136,6 +136,7 @@ fn media_round_trip() {
         grid: [4, 6],
         frames: 22,
         steps: 2,
+        max_tokens: Target::DEFAULT_TOKENS,
     };
     let sound: Vec<_> = (0..t.samples() * 800)
         .flat_map(|i| [(i as f32 * 0.1).sin() * 0.2, 0.])

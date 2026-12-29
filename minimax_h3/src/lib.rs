@@ -126,6 +126,7 @@ impl Request {
         let mut refs = vec![];
         let mut cache_threshold = 0.;
         let mut preset = None;
+        let mut max_tokens = Target::DEFAULT_TOKENS;
         let (mut width, mut height, mut frames, mut steps, mut edge, mut seed) =
             (512, 288, 120, None, 512, 42);
         let mut args = args[1..].iter();
@@ -168,6 +169,15 @@ impl Request {
                 "--width" => width = number()?,
                 "--height" => height = number()?,
                 "--frames" => frames = number()?,
+                "--max-tokens" => {
+                    max_tokens = number()?;
+                    if !(1..=Target::MAX_TOKENS).contains(&max_tokens) {
+                        return Err(format!(
+                            "Use --max-tokens between 1 and {}",
+                            Target::MAX_TOKENS
+                        ));
+                    }
+                }
                 "--steps" => steps = Some(number()?),
                 "--adapter" | "--turbo" => {
                     use Preset::*;
@@ -238,6 +248,7 @@ impl Request {
             grid: [height / 32, width / 32],
             frames,
             steps,
+            max_tokens,
         };
         if !download_only {
             // First/last frames match the canvas. Other stills have at least
@@ -324,6 +335,26 @@ mod tests {
         let small = parse_args("t2va --prompt pan").unwrap();
         assert!(small.target.check_budget(0, 16384).is_ok());
         assert!(small.target.check_budget(0, 16385).is_err());
+    }
+
+    #[test]
+    fn token_override_is_per_request() {
+        let args = "t2va --width 1344 --height 768 --frames 345 --adapter turbo-4 --prompt pan";
+        assert!(parse_args(args).is_err());
+        let request = parse_args(&format!("{args} --max-tokens 131072")).unwrap();
+        assert_eq!(request.target.max_tokens, 131072);
+        assert!(request.target.check_budget(0, 42).is_ok());
+        assert!(request.target.check_budget(0, 16385).is_err());
+        let exact = parse_args(&format!("{args} --max-tokens 104008")).unwrap();
+        assert!(exact.target.check_budget(0, 42).is_ok());
+        assert!(exact.target.check_budget(1, 42).is_err());
+        assert!(exact.target.check_packed(104009).is_err());
+        for value in ["0", "-1", "many", "131073", "103966"] {
+            assert!(parse_args(&format!("{args} --max-tokens {value}")).is_err());
+        }
+        assert!(parse_args("t2va --prompt pan --max-tokens 100").is_err());
+        assert!(parse_args("t2va --prompt pan --max-tokens 131072 --frames 346").is_err());
+        assert!(parse_args(args).is_err());
     }
 
     #[test]

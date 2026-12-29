@@ -7,7 +7,7 @@ fn main() {
         return;
     }
     println!("cargo:rustc-cfg=h3_metal");
-    metal_build::compile_archive("minimax_h3", &["src/apple.m"], "15.0");
+    metal_build::compile_archive("minimax_h3", &["src/apple.m", "src/dit/memory.m"], "15.0");
     for framework in [
         "Foundation",
         "Metal",

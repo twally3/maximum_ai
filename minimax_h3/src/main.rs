@@ -14,6 +14,7 @@ const HELP: &str = "MiniMax H3 • local generation on Apple silicon
   --width N        pixel width, multiple of 32 (512)
   --height N       pixel height, multiple of 32 (288)
   --frames N       24 fps, rounded up to 17n+5 (120 becomes 124)
+  --max-tokens N   joint token budget (65536, up to 131072 experimentally)
   --steps N        schedule points, including the endpoint (50)
   --adapter NAME   turbo-4, turbo-8 (LightX2V) or pdd (Alibaba PAI, 8 passes)
   --turbo N        shorthand for --adapter turbo-4 or turbo-8

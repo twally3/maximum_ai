@@ -1,6 +1,11 @@
+#[cfg(test)]
+pub(crate) mod allocator;
+#[cfg(test)]
+pub(crate) mod profile;
+
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::BTreeMap,
     ffi::{CString, c_char, c_void},
     rc::Rc,
 };
@@ -84,7 +89,9 @@ pub fn fp(w: u16) -> f32 {
     f32::from_bits((w as u32) << 16)
 }
 
-struct Buffer(Id);
+// Capacity is in u16 words. A smaller tensor borrows the entire allocation
+// and returns it at its original capacity when the final view is dropped.
+struct Buffer(Id, usize);
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe { h3_release_obj(self.0) }
@@ -93,9 +100,48 @@ impl Drop for Buffer {
 // Recycled storage may still be in use on the serial Metal queue. Host
 // writes require either a fresh allocation or an explicit wait first.
 thread_local! {
-    static FREE:RefCell<HashMap<usize,Vec<Buffer>>>=RefCell::default();
+    static FREE: RefCell<BTreeMap<usize, Vec<Buffer>>> = RefCell::default();
+    static BEST_FIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static EXACT_SIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
+#[cfg(test)]
+pub(crate) fn set_exact_size(exact: bool) {
+    assert_eq!(recycled_bytes(), 0);
+    EXACT_SIZE.set(exact);
+}
+
+// Scope best-fit to short-lived denoising scratch. A small setup tensor
+// must not pin a much larger weight expansion for the rest of generation.
+#[must_use]
+pub(super) fn best_fit() -> impl Drop {
+    struct Restore(bool, std::marker::PhantomData<Rc<()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BEST_FIT.set(self.0);
+        }
+    }
+    #[cfg(test)]
+    let enabled = !EXACT_SIZE.get();
+    #[cfg(not(test))]
+    let enabled = true;
+    Restore(BEST_FIT.replace(enabled), std::marker::PhantomData)
+}
+
+// Keep only nonempty buckets, so the first suitable key always has a buffer.
+fn take_buffer<T>(pool: &mut BTreeMap<usize, Vec<T>>, len: usize) -> Option<T> {
+    let (&capacity, bucket) = pool.range_mut(len..).next()?;
+    if capacity != len && !BEST_FIT.get() {
+        return None;
+    }
+    let buffer = bucket.pop().unwrap();
+    if bucket.is_empty() {
+        pool.remove(&capacity);
+    }
+    Some(buffer)
+}
+
 pub fn split_projections() -> bool {
     SPLIT.get()
 }
@@ -123,11 +169,10 @@ struct Storage {
 impl Drop for Storage {
     fn drop(&mut self) {
         if self.temporary {
-            FREE.with_borrow_mut(|m| {
-                m.entry(self.len)
-                    .or_default()
-                    .push(self.buffer.take().unwrap())
-            })
+            let buffer = self.buffer.take().unwrap();
+            #[cfg(test)]
+            allocator::recycle(buffer.0);
+            FREE.with_borrow_mut(|m| m.entry(buffer.1).or_default().push(buffer))
         }
     }
 }
@@ -142,12 +187,20 @@ impl Tensor {
         let len = n.checked_mul(d).unwrap();
         assert!(len > 0 && len <= i32::MAX as usize);
         let b = if temporary {
-            FREE.with_borrow_mut(|m| m.get_mut(&len).and_then(Vec::pop))
+            FREE.with_borrow_mut(|m| take_buffer(m, len))
         } else {
             None
         };
-        let b = b.unwrap_or_else(|| Buffer(unsafe { h3_gpu_alloc(len * 2) }));
+        #[cfg(test)]
+        let reused = b.is_some();
+        let b = b.unwrap_or_else(|| {
+            #[cfg(test)]
+            let _timer = profile::section("buffer allocation");
+            Buffer(unsafe { h3_gpu_alloc(len * 2) }, len)
+        });
         assert!(!b.0.is_null(), "Cannot allocate {} MB", len >> 19);
+        #[cfg(test)]
+        allocator::request(b.0, len * 2, b.1 * 2, temporary, reused);
         Self {
             data: Rc::new(Storage {
                 buffer: Some(b),
@@ -181,6 +234,21 @@ impl Tensor {
             }
         })
     }
+    // A pooled buffer may still have queued GPU work, including a prefix
+    // copy. Fence it and require unique ownership before a host write.
+    pub fn rows_mut(&mut self, start: usize, rows: usize) -> &mut [u16] {
+        assert!(start <= self.n && rows <= self.n - start);
+        assert_eq!(self.n.checked_mul(self.d), Some(self.data.len));
+        assert!(Rc::get_mut(&mut self.data).is_some(), "shared tensor");
+        wait();
+        // SAFETY: alloc checks n*d. The slice is in bounds, and the
+        // exclusive borrow prevents submission of new work on this tensor.
+        unsafe {
+            let ptr = h3_gpu_ptr(self.id()).cast::<u16>().add(start * self.d);
+            std::slice::from_raw_parts_mut(ptr, rows * self.d)
+        }
+    }
+
     pub fn read(&self) -> Vec<u16> {
         // No GPU writes may be pending during the host copy.
         wait();
@@ -200,6 +268,14 @@ impl Tensor {
         Self::new(self.n, self.d)
     }
     pub fn linear(&self, w: &Self, b: Option<&Self>) -> Self {
+        #[cfg(test)]
+        let _timer = profile::section(match (self.d, w.n) {
+            (5376, 7168) => "Q/K/V projections",
+            (7168, 5376) => "attention output projection",
+            (5376, 28672) => "FFN up/gate projection",
+            (14336, 5376) => "FFN down projection",
+            _ => "other matrix multiplication",
+        });
         assert_eq!(self.d, w.d);
         let out = Self::new(self.n, w.n);
         // Only these bias-free H3 projections matched Metal's BF16 results
@@ -261,6 +337,12 @@ impl Tensor {
     }
 }
 pub fn graph(op: i32, args: &[&Tensor], p: [usize; 6]) {
+    #[cfg(test)]
+    let _timer = profile::section(match op {
+        4 => "grouped SDPA",
+        3 => "dense SDPA",
+        _ => "other graph",
+    });
     let ids: Vec<_> = args.iter().map(|t| t.id()).collect();
     unsafe {
         h3_gpu_graph(
@@ -278,6 +360,8 @@ pub(super) fn run(
     y: usize,
     threads: usize,
 ) {
+    #[cfg(test)]
+    let _timer = profile::section(name);
     let ids: Vec<_> = args.iter().map(|t| t.id()).collect();
     let params: Vec<_> = params.iter().map(|&v| u32::try_from(v).unwrap()).collect();
     let name = CString::new(name).unwrap();
@@ -553,6 +637,42 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Metal"]
+    fn smaller_views_return_the_original_metal_buffer() {
+        let _pool = crate::Pool::new();
+        let _device = init();
+        let _reuse = best_fit();
+        let large = Tensor::new(128, 64);
+        let id = large.id();
+        drop(large);
+        let mut small = Tensor::new(8, 16);
+        assert_eq!(small.id(), id);
+        small.rows_mut(0, 8).fill(bf(3.));
+        let view = small.view(32);
+        drop(small);
+        assert_eq!(recycled_bytes(), 0);
+        assert_eq!(view.read(), vec![bf(3.); 128]);
+        drop(view);
+        assert_eq!(recycled_bytes(), 128 * 64 * 2);
+        assert_eq!(Tensor::new(128, 64).id(), id);
+    }
+
+    #[test]
+    fn smallest_sufficient_buffer_wins() {
+        let mut pool = BTreeMap::from([(4, vec![1]), (8, vec![2, 3]), (16, vec![4])]);
+        assert_eq!(take_buffer(&mut pool, 17), None);
+        assert_eq!(take_buffer(&mut pool, 5), None);
+        let reuse = best_fit();
+        assert_eq!(take_buffer(&mut pool, 5), Some(3));
+        assert_eq!(take_buffer(&mut pool, 8), Some(2));
+        assert_eq!(take_buffer(&mut pool, 8), Some(4));
+        drop(reuse);
+        assert_eq!(take_buffer(&mut pool, 3), None);
+        assert_eq!(take_buffer(&mut pool, 4), Some(1));
+        assert!(pool.is_empty());
+    }
 
     #[test]
     #[ignore = "requires Metal"]

@@ -153,7 +153,9 @@ pub fn run(r: Request) -> Result<()> {
         target,
         &mut rng,
         sampling,
-    );
+        #[cfg(test)]
+        None,
+    )?;
     drop(weights);
     gpu::trim();
     eprintln!(

@@ -25,11 +25,18 @@ impl Linear {
             b: weights.floats(&format!("{k}.bias")),
         }
     }
-    pub fn apply(&self, x: &[f32]) -> Vec<f32> {
-        let mut y = matmul(x, &self.w, self.w.len() / self.b.len());
+    pub fn input_dim(&self) -> usize {
+        self.w.len() / self.b.len()
+    }
+    pub fn apply_into(&self, x: &[f32], y: &mut [f32]) {
+        matmul_into(x, &self.w, self.input_dim(), y);
         for (v, b) in y.iter_mut().zip(self.b.iter().cycle()) {
             *v += b;
         }
+    }
+    pub fn apply(&self, x: &[f32]) -> Vec<f32> {
+        let mut y = vec![0.; (x.len() / self.input_dim()) * self.b.len()];
+        self.apply_into(x, &mut y);
         y
     }
 }

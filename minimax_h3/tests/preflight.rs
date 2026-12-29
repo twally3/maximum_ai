@@ -57,6 +57,32 @@ fn invalid_inputs_fail_before_resolving_shards() -> native::Result<()> {
         ],
         "65536-token memory budget",
     )?;
+    check(
+        &[
+            "t2va",
+            "--width",
+            "1344",
+            "--height",
+            "768",
+            "--frames",
+            "345",
+            "--prompt",
+            "pan",
+            "--max-tokens",
+            "131072",
+        ],
+        "Missing local checkpoint file",
+    )?;
+    check(
+        &[
+            "t2va",
+            "--prompt",
+            &" pan".repeat(100),
+            "--max-tokens",
+            "5800",
+        ],
+        "5800-token memory budget",
+    )?;
     // A valid prompt should reach checkpoint resolution.
     check(
         &["t2va", "--prompt", "pan"],

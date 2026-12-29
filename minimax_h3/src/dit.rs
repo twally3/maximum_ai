@@ -99,6 +99,80 @@ fn update(x: &mut [f32], v: &[f32], s: &[f32]) {
         assert!(x.is_finite(), "non-finite velocity");
     }
 }
+
+const PROJECTION_TILE_ROWS: usize = 1024;
+
+fn projection_tiles(range: std::ops::Range<usize>) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut start = range.start;
+    std::iter::from_fn(move || {
+        if start >= range.end {
+            return None;
+        }
+        let remaining = range.end - start;
+        // Accelerate can change summation order for a tiny final matrix
+        // (notably one row). Leave at least half a tile for the last call.
+        let rows = if remaining <= PROJECTION_TILE_ROWS {
+            remaining
+        } else if remaining < PROJECTION_TILE_ROWS + PROJECTION_TILE_ROWS / 2 {
+            PROJECTION_TILE_ROWS / 2
+        } else {
+            PROJECTION_TILE_ROWS
+        };
+        let tile = start..start + rows;
+        start += rows;
+        Some(tile)
+    })
+}
+
+// Convert one FP32 tile at a time directly into the final shared BF16
+// tensor. This also bounds the working set for large reference inputs.
+fn project_input(dest: &mut Tensor, start: usize, data: &[f32], proj: &Linear) -> usize {
+    let width = proj.input_dim();
+    let count = data.len() / width;
+    assert_eq!(count * width, data.len());
+    let d = dest.d;
+    let output = dest.rows_mut(start, count);
+    let mut scratch = vec![0.; count.min(PROJECTION_TILE_ROWS) * d];
+    for tile in projection_tiles(0..count) {
+        let values = &mut scratch[..tile.len() * d];
+        proj.apply_into(&data[tile.start * width..tile.end * width], values);
+        for (word, &v) in output[tile.start * d..tile.end * d]
+            .iter_mut()
+            .zip(values.iter())
+        {
+            *word = gpu::bf(v);
+        }
+    }
+    count
+}
+
+// Normalization, step modulation and projection are independent per row.
+// Consume each velocity tile immediately so neither the 5376-wide FP32
+// readback nor the projected velocities need a full-sequence allocation.
+fn project_output(
+    x: &Tensor,
+    range: std::ops::Range<usize>,
+    norm: &Tensor,
+    modulation: &Mod,
+    proj: &Linear,
+    mut consume: impl FnMut(&[f32]),
+) {
+    // The output head uses one modulation vector for the entire modality.
+    assert_eq!(modulation.stride, 0);
+    for range in projection_tiles(range) {
+        let tile = Tensor::new(range.len(), x.d);
+        x.copy_to(range.start, &tile, 0, tile.n);
+        let normalized = tile.rms_h3(norm);
+        let values: Vec<_> = modulation
+            .apply(&normalized, None, 0)
+            .read()
+            .into_iter()
+            .map(fp)
+            .collect();
+        consume(&proj.apply(&values));
+    }
+}
+
 fn times(w: &Weights, video: &[f32], audio: &[f32]) -> Tensor {
     let mut x = vec![];
     for i in 0..video.len() - 1 {
@@ -160,6 +234,8 @@ pub fn block(
     ada: Option<Mod>,
     decoder: Option<Decoder>,
 ) -> Tensor {
+    // Only the main denoising blocks have adaptive modulation.
+    let _reuse = ada.is_some().then(gpu::best_fit);
     let weight = |key: &str| w.get(&format!("{name}.{key}.weight"));
     let project = |x: &Tensor, key: &str| w.linear(x, &format!("{name}.{key}"));
     let norm = |x: &Tensor, i: usize| {
@@ -188,6 +264,8 @@ pub fn block(
         }
     };
     let x = {
+        #[cfg(test)]
+        gpu::allocator::phase("Attention norm and modulation");
         let z = norm(x, 1);
         let d = if decoder.is_some() { 64 } else { 128 };
         let qk = |key: &str| {
@@ -203,16 +281,26 @@ pub fn block(
                 r
             }
         };
+        #[cfg(test)]
+        gpu::allocator::phase("Q/K/V projections and rotary embeddings");
         let (q, k, v) = (qk("q"), qk("k"), project(&z, "attn.to_v"));
+        #[cfg(test)]
+        gpu::allocator::phase("Attention");
         let a = if let Some(decoder) = &decoder {
             q.batched_attention(&k, &v, d, decoder.batch)
         } else {
             q.joint_attention(&k, &v, d)
         };
+        #[cfg(test)]
+        gpu::allocator::phase("Attention output and residual");
         skip(x, project(&a, "attn.to_out.0"), 1)
     };
+    #[cfg(test)]
+    gpu::allocator::phase("FFN norm and modulation");
     let z = norm(&x, 2);
     // Expand each Q8 matrix once per block, even for multiple row tiles.
+    #[cfg(test)]
+    gpu::allocator::phase("FFN weight expansion");
     let up = w.projection(&format!("{name}.ff.net.0.proj"));
     let down = w.projection(&format!("{name}.ff.net.2"));
     let ff = |z: &Tensor| {
@@ -222,6 +310,8 @@ pub fn block(
         gpu::map("packed_swiglu", &[&a, &b], &[len, b.d], len);
         down(&b)
     };
+    #[cfg(test)]
+    gpu::allocator::phase("FFN projections and SwiGLU");
     let y = if z.n <= 8192 {
         ff(&z)
     } else {
@@ -233,6 +323,8 @@ pub fn block(
         }
         y
     };
+    #[cfg(test)]
+    gpu::allocator::phase("FFN residual");
     skip(&x, y, 2)
 }
 
@@ -333,6 +425,7 @@ impl ProjectionTrial {
     }
 }
 
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 pub fn generate(
     w: &Weights,
     text: Tensor,
@@ -341,15 +434,13 @@ pub fn generate(
     target: &Target,
     rng: &mut Noise,
     sampling: crate::adapter::Sampling,
-) -> (Vec<f32>, Vec<f32>) {
+    #[cfg(test)] resident: Option<&memory::Resident>,
+) -> Result<(Vec<f32>, Vec<f32>), String> {
     let threshold = sampling.cache_threshold;
     let layout = Layout::new(target, tags, conditions);
     let n = layout.rows.len();
     eprintln!("Denoising {n} tokens");
-    assert!(
-        n <= 65536,
-        "Use fewer references or a smaller canvas to fit memory"
-    );
+    target.check_packed(n)?;
     let rows = Tensor::limits(&layout.rows);
     let cs = Tensor::phases(n, 96, |i, j| {
         layout.positions[i][j / 16] * 10000f32.powf(-((j % 16) as f32) / 16.)
@@ -375,7 +466,7 @@ pub fn generate(
         )]
     });
     assert!(output.len() == 1 || output.len() == target.steps - 1);
-    let prefix = Tensor::new(layout.audio, 5376);
+    let mut prefix = Tensor::new(layout.audio, 5376);
     context.copy_to(0, &prefix, 0, text.n);
     let mut dst = text.n;
     for c in conditions {
@@ -383,9 +474,7 @@ pub fn generate(
             if data.is_empty() {
                 continue;
             }
-            let z = Tensor::floats(&proj.apply(data), 5376);
-            z.copy_to(0, &prefix, dst, z.n);
-            dst += z.n;
+            dst += project_input(&mut prefix, dst, data, proj);
         }
     }
     assert_eq!(layout.audio, dst);
@@ -405,6 +494,10 @@ pub fn generate(
         gpu::submit();
     }
     gpu::trim();
+    #[cfg(test)]
+    if let Some(probe) = resident {
+        probe.preload(w);
+    }
     let mut draw = |len| (0..len).map(|_| rng.normal()).collect::<Vec<_>>();
     let mut video = draw((n - layout.video) * 96);
     let mut audio = draw((layout.video - layout.audio) * 32);
@@ -414,11 +507,14 @@ pub fn generate(
         .then(ProjectionTrial::default);
     for step in 0..target.steps - 1 {
         let now = Instant::now();
-        let x = Tensor::new(n, 5376);
+        let mut x = Tensor::new(n, 5376);
         prefix.copy_to(0, &x, 0, prefix.n);
         for (start, data, proj) in [(layout.audio, &audio, &ai), (layout.video, &video, &vi)] {
-            let z = Tensor::floats(&proj.apply(data), 5376);
-            z.copy_to(0, &x, start, z.n);
+            project_input(&mut x, start, data, proj);
+        }
+        #[cfg(test)]
+        if let Some(probe) = resident {
+            probe.before_block(&x)?;
         }
         let layers = |mut x: Tensor, range: std::ops::Range<usize>| {
             for i in range {
@@ -429,6 +525,8 @@ pub fn generate(
                     base: 4 * step * table.d,
                     stride: 6 * x.d,
                 };
+                #[cfg(test)]
+                let started = Instant::now();
                 x = block(
                     w,
                     &x,
@@ -438,10 +536,40 @@ pub fn generate(
                     None,
                 );
                 gpu::submit();
+                #[cfg(test)]
+                if let Some(probe) = resident {
+                    probe.progress(i, started);
+                }
             }
             x
         };
+        // Keep the same weights, buffer pool and hidden state across the
+        // requested prefix. Stop before residual caching or output heads.
+        #[cfg(test)]
+        if let Some(probe) = resident
+            && let Some(count) = probe.live_blocks()
+        {
+            for i in 0..count {
+                let begin = Instant::now();
+                x = layers(x, i..i + 1);
+                gpu::wait();
+                eprintln!(
+                    "Block {i} completed in {:.3}s",
+                    begin.elapsed().as_secs_f64()
+                );
+                probe.check_output(i, &mut x);
+            }
+            return Ok((Vec::new(), Vec::new()));
+        }
         let first = layers(x, 0..1);
+        #[cfg(test)]
+        let mut first = first;
+        #[cfg(test)]
+        if let Some(probe) = resident
+            && !probe.continue_pass(&mut first)
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let (middle, reused) =
             cache.middle(first, &layout, threshold, step, target.steps - 1, |x| {
                 layers(x, 1..48)
@@ -450,26 +578,31 @@ pub fn generate(
         if step == 0 && std::env::var_os("MEM").is_some() {
             gpu::log_memory();
         }
-        let head = |start: usize, end: usize, idx: usize, proj: &Linear| {
-            let z = Tensor::new(end - start, 5376);
-            x.copy_to(start, &z, 0, z.n);
-            let z = z.rms_h3(w.get("norm_out.norm.weight"));
+        let head = |range, idx: usize, proj: &Linear, state: &mut [f32], sigmas: &[f32]| {
             let m = Mod {
                 table: &out_table,
                 rows: &rows,
                 base: (4 * step + idx) * out_table.d,
                 stride: 0,
             };
-            let values: Vec<_> = m.apply(&z, None, 0).read().into_iter().map(fp).collect();
-            proj.apply(&values)
+            let mut offset = 0;
+            project_output(
+                &x,
+                range,
+                w.get("norm_out.norm.weight"),
+                &m,
+                proj,
+                |velocity| {
+                    let end = offset + velocity.len();
+                    update(&mut state[offset..end], velocity, sigmas);
+                    offset = end;
+                },
+            );
+            assert_eq!(offset, state.len());
         };
         let (vo, ao) = &output[if output.len() == 1 { 0 } else { step }];
-        update(&mut video, &head(layout.video, n, 0, vo), &vs[step..]);
-        update(
-            &mut audio,
-            &head(layout.audio, layout.video, 1, ao),
-            &asig[step..],
-        );
+        head(layout.video..n, 0, vo, &mut video, &vs[step..]);
+        head(layout.audio..layout.video, 1, ao, &mut audio, &asig[step..]);
         let elapsed = now.elapsed().as_secs_f64();
         eprintln!(
             "Step {}/{}  {:.2}s{}",
@@ -478,6 +611,10 @@ pub fn generate(
             elapsed,
             if reused { " (cached)" } else { "" }
         );
+        #[cfg(test)]
+        if resident.is_some() {
+            break;
+        }
         if let Some(benchmark) = &mut trial {
             let use_split = benchmark.record(step, elapsed);
             gpu::set_split_projections(use_split);
@@ -493,12 +630,29 @@ pub fn generate(
         }
     }
     gpu::set_split_projections(split);
-    (video, audio)
+    Ok((video, audio))
 }
+
+#[cfg(test)]
+mod memory;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projection_tile_boundaries() {
+        for count in [0, 1, 1023, 1024, 1025, 1535, 1536, 2049, 102816] {
+            let mut next = 17;
+            for tile in projection_tiles(next..next + count) {
+                assert_eq!(tile.start, next);
+                assert!((1..=PROJECTION_TILE_ROWS).contains(&tile.len()));
+                assert!(count < PROJECTION_TILE_ROWS || tile.len() >= PROJECTION_TILE_ROWS / 2);
+                next = tile.end;
+            }
+            assert_eq!(next, 17 + count);
+        }
+    }
+
     #[test]
     #[ignore = "requires Metal"]
     fn residual_cache() {
@@ -570,6 +724,7 @@ mod tests {
             grid: [2, 2],
             frames: 124,
             steps: 3,
+            max_tokens: Target::DEFAULT_TOKENS,
         };
         let anchors = [Kind::First, Kind::Last].map(|kind| Condition {
             kind,
@@ -595,6 +750,7 @@ mod tests {
             grid: [1, 1],
             frames: 22,
             steps: 2,
+            max_tokens: Target::DEFAULT_TOKENS,
         };
         let refs = [
             (Kind::Image, 1, 0),

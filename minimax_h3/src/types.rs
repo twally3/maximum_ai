@@ -10,8 +10,12 @@ pub struct Target {
     pub grid: [usize; 2],
     pub frames: usize,
     pub steps: usize,
+    pub max_tokens: usize,
 }
 impl Target {
+    pub const DEFAULT_TOKENS: usize = 65_536;
+    pub const MAX_TOKENS: usize = 131_072;
+
     pub fn temporal(&self) -> usize {
         self.frames / 17 * 5 + 2
     }
@@ -24,10 +28,14 @@ impl Target {
             return Err("Over 16384 conditioning tokens. Reduce prompt length, --ref-edge or reference count.".into());
         }
         let target = self.samples() * 2 + self.grid.iter().product::<usize>() * self.temporal();
-        let total = target + references + conditioning;
-        if total > 65536 {
+        self.check_packed(target + references + conditioning)
+    }
+
+    pub fn check_packed(&self, total: usize) -> Result<(), String> {
+        if total > self.max_tokens {
             return Err(format!(
-                "{total} packed tokens exceed the 65536-token memory budget. Reduce dimensions, duration or reference size."
+                "{total} packed tokens exceed the {}-token memory budget. Reduce dimensions, duration or reference size.",
+                self.max_tokens
             ));
         }
         Ok(())

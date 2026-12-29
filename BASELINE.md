@@ -610,3 +610,574 @@ footprint was 27.51 GiB.
 The inspector decoded 124 frames at 24 fps with zero timestamp errors and
 no adjacent duplicate luma frames. Decoded stereo audio lasted 5.1667 s
 and peaked at −4.50 dBFS. This single render covers one prompt and adapter.
+
+### H3 memory at 1344×768 before output tiling
+
+The [staged memory benchmark](minimax_h3/README.md#staged-memory-benchmark)
+ran on the 48 GiB M3 Max with the cached 768p LightX2V Turbo 4 v1.2 adapter.
+Each stage ran in a separate process with synthetic inputs and no reference
+media. The 209-frame stage used 2,344 prompt tokens to reach the current
+65,536-token limit exactly. The other stages used 42 prompt tokens.
+
+| Frames | Total tokens | Block 0 time (s) | Metal after block (GiB) | Measured process peak (GiB) | Estimated peak with all blocks (GiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 124 | 37,752 | 6.13 | 11.68 | 14.05 | 33.99 |
+| 209 | 65,536 | 15.18 | 14.16 | 17.91 | 37.85 |
+| 294 | 88,718 | 27.62 | 18.12 | 23.38 | 43.31 |
+| 345 | 104,008 | 36.31 | 19.73 | 25.89 | 45.83 |
+
+The estimate adds 19.935 GiB for the other 49 blocks' packed weights,
+normalization parameters and modulation tables. The large AdaLN matrices
+stream through memory during setup. Metal allocations overlap the process
+footprint and must not be added again. At 345 frames the process peak
+increased from 19.71 GiB after block 0 to 25.89 GiB during the video output
+projection and host readback.
+
+The standalone 124-frame Turbo 4 render peaked at 35.50 GiB, 1.51 GiB above
+the control estimate. This difference can change with sequence length.
+The probe omits full denoising, media encoding and decoding, and some
+transient allocations. The 345-frame estimate leaves only 2.17 GiB for
+macOS, other applications and any omitted allocations on this machine.
+The test does not establish that a complete render fits.
+
+The four stages took 158.58 s in total, including offline checkpoint
+verification in each process. Memory pressure stayed normal, swap usage
+stayed at 3.499 GiB and free disk space stayed above 86 GiB.
+
+### H3 output projection memory
+
+The [staged benchmark](minimax_h3/README.md#staged-memory-benchmark) now calls
+the same output projection as generation. It runs normalization, modulation,
+BF16 readback, conversion to FP32 and projection in tiles of up to 1,024 rows.
+Generation applies each tile's velocity directly to the matching latent rows.
+The table compares independent process peaks from the original and tiled
+runs on the same 48 GiB M3 Max at 1344×768 with Turbo 4 v1.2.
+
+| Frames | Tokens | Original peak (GiB) | Tiled peak (GiB) | Saved (GiB) | Tiled estimate with all blocks (GiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 124 | 37,752 | 14.054 | 11.904 | 2.150 | 31.838 |
+| 209 | 65,536 | 17.914 | 14.229 | 3.685 | 34.164 |
+| 294 | 88,718 | 23.377 | 18.188 | 5.189 | 38.123 |
+| 345 | 104,008 | 25.893 | 19.817 | 6.076 | 39.752 |
+
+At 345 frames, the increase in peak footprint during the video projection
+fell from 6.182 GiB to 0.107 GiB. The tiled projection took 0.194 s.
+The four stages took 153.57 s in total. Pressure stayed normal, swap
+usage stayed at 3.499 GiB and free disk space stayed at or above 86.23 GiB.
+
+The control stage compared the tiled and original projections on separate
+synthetic inputs with real output weights. All 396,384 video and 36,800
+audio FP32 values matched bit for bit. A final tile of one row caused
+rounding differences in an earlier trial. For multi-tile inputs the code
+now reserves at least 512 rows for the final tile.
+
+The last column adds the same 19.935 GiB of omitted weights and tables as
+the original benchmark. A complete render can peak in a different operation,
+including the input projection on a later step. These measurements cover
+one transformer block and the output projection, with no video generation.
+
+### H3 input projection memory
+
+The [staged benchmark](minimax_h3/README.md#staged-memory-benchmark) now
+measures the start of a subsequent pass with the transformer buffers still
+in memory. It uses the same 1344×768 configurations, 48 GiB M3 Max and
+Turbo 4 adapter as the output test. Both paths use the tiled output head.
+Each stage records the process peak after the tiled input, then repeats
+the input projection with full matrices in the same process. Both paths
+use identical synthetic latents, real weights and the same destination.
+
+| Frames | Tokens | Full input peak (GiB) | Tiled input peak (GiB) | Saved (GiB) | Estimated peak with all blocks, full → tiled (GiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 124 | 37,752 | 13.052 | 11.927 | 1.125 | 32.987 → 31.862 |
+| 209 | 65,536 | 16.163 | 14.277 | 1.885 | 36.097 → 34.212 |
+| 294 | 88,718 | 20.513 | 18.192 | 2.321 | 40.448 → 38.126 |
+| 345 | 104,008 | 22.619 | 19.821 | 2.798 | 42.554 → 39.756 |
+
+The new input path reuses a 21 MiB FP32 buffer for up to 1,024 rows and
+writes BF16 values directly into the shared Metal tensor. All 1,578,092,544
+video and audio input values matched the full projection bit for bit.
+At 345 frames a single input projection took 0.657 s with tiles and
+1.517 s with full matrices. The timings exclude comparison and include
+synchronization. The four stages took 162.97 s. Pressure stayed normal,
+swap stayed at 3.499 GiB and free disk space stayed at or above 86.23 GiB.
+
+The last column includes 19.935 GiB for omitted weights and tables.
+The earlier output test ended before this input allocation. The two
+savings occur at different times and cannot be added to predict the
+peak of a complete render. No diffusion loop or media export ran.
+
+### H3 block 0 profile
+
+The [block profiler](minimax_h3/README.md#profile-transformer-block-0) ran
+one joint transformer block on the 48 GiB M3 Max with Q8 weights, BF16
+activations, split CPU/GPU projections and the 768p Turbo 4 v1.2 adapter.
+The synthetic input represented 1344×768 at 345 frames, with 102,816 video,
+1,150 audio and 42 prompt tokens. All 559,147,008 output values were finite.
+
+| Operation | Wall time (s) | Share |
+| --- | ---: | ---: |
+| Grouped scaled dot-product attention | 29.3615 | 78.39% |
+| Feed-forward up and gate projection | 2.5937 | 6.92% |
+| Query, key and value projections | 1.7583 | 4.69% |
+| Feed-forward down projection | 1.5183 | 4.05% |
+| Attention output projection | 0.6701 | 1.79% |
+| LoRA updates | 0.6108 | 1.63% |
+| Gather and scatter attention heads | 0.5026 | 1.34% |
+| Modulation, normalization, rotary embeddings, SwiGLU, copies and other overhead | 0.3443 | 0.92% |
+| Block weight loading | 0.0708 | 0.19% |
+| Q8 expansion | 0.0258 | 0.07% |
+| **Total** | **37.4562** | **100%** |
+
+The eight attention calls processed seven heads each. Each call took
+3.447–4.029 s. The timers wait for Metal after each outer operation and
+count nested work only once. Split projections include their CPU work,
+GPU work and synchronization. The times include first-use costs inside
+the block. They exclude checkpoint verification, adapter setup and input
+construction. This synchronized run took 2.4% longer than the 36.576 s
+block in the input projection benchmark. One sample cannot separate
+the effect of timing barriers from normal run-to-run variation.
+
+The complete test took 54.89 s and peaked at 19.717 GiB for the probe
+process. Memory pressure stayed normal, swap remained at 3.445 GiB and
+free disk space stayed at or above 86.19 GiB. No video was generated.
+
+The first experiment to try is a comparison of attention group sizes
+at the same sequence length. Keep full token visibility and measure
+peak memory, execution time and output differences against seven heads
+per group. Next, compare feed-forward tile sizes and the split projection
+with a Metal-only control. These are proposed experiments.
+
+### H3 full transformer residency
+
+The [residency test](minimax_h3/README.md#check-full-transformer-residency)
+ran in `pass` mode on the 48 GiB M3 Max. The request used 1344×768, 345
+frames, 42 synthetic prompt tokens and no references. The 104,008 tokens
+fit the experimental `--max-tokens 131072` setting. The test used the
+cached Q8 transformer and the Turbo 4 v1.2 768p adapter. It prepared all
+50 modulation tables and loaded all 50 blocks into the normal weight caches.
+
+| Stage | Process footprint (GiB) | Free and file-backed memory (GiB) |
+| --- | ---: | ---: |
+| Initial | 0.002 | 34.14 |
+| Before block weight preload | 4.100 | 30.13 |
+| All 50 blocks loaded | 23.319 | 11.02 |
+| After input projection | 24.538 | 9.78 |
+| After cleanup | 0.119 | 34.05 |
+
+The process peaked at 24.538 GiB before the first main transformer block.
+Metal reported 24.295 GiB allocated. macOS reported a resident set of
+7.395 GiB and 16.840 GiB of compressed memory for the process. Loading
+all the weights did not keep all their pages resident and uncompressed.
+These counters overlap.
+
+The [earlier staged peak](#h3-input-projection-memory) of 19.821 GiB
+included 3.917 GiB of setup, about 0.405 GiB for one packed block and
+1.042 GiB for the input tensor. Subtracting those allocations gives
+about 14.46 GiB of additional workspace. The test rounds this up to
+15 GiB and keeps 4 GiB in reserve. Available memory fell 9.218 GiB
+short of that threshold. The test stopped before block 0 and returned
+a nonzero status. The previous 39.756 GiB full-transformer peak remains
+an estimate.
+
+The test took 23.54 s. Memory pressure stayed normal, swap held at
+3.429 GiB and free disk space stayed at or above 86.19 GiB. No complete
+denoising step, decoding or export ran.
+
+### H3 live memory pressure test
+
+After a reboot, the same 1344×768, 345-frame Turbo 4 test used
+`H3_MEMORY_PROBE=live` to start block 0 without requiring 15 GiB of
+workspace in advance. The test loaded all 50 blocks and used the same
+42 synthetic prompt tokens. The monitor polled every 10 ms.
+
+| Stage | H3 footprint (GiB) | Available (GiB) | H3 compressed (GiB) | Wired, system (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Initial | 0.002 | 33.97 | 0.000 | 3.756 |
+| Projected input | 24.538 | 12.39 | 17.001 | 3.890 |
+| Pressure warning | 27.506 | 8.19 | 19.160 | 8.023 |
+
+The monitor stopped the child 23.20 s into the test when macOS pressure
+rose from normal to warning during block 0. H3 had read 0 MiB from swap.
+The last sample showed zero system swap use. Two seconds after exit,
+pressure was normal and system swap use was 283.19 MiB, above the
+256 MiB stop threshold. The counters cannot identify which apps owned
+those pages. Free disk space stayed above 93 GiB.
+
+The 4 GiB reserve did not trigger the stop. H3 itself had a substantial
+compressed footprint before the warning. The run did not establish a
+full block peak, sustained swap rate or full denoising time.
+
+### H3 block 0 buffer allocations
+
+The original [allocator trace](minimax_h3/README.md#trace-temporary-buffers-in-block-0)
+used exact-size reuse for one main transformer block at 1344×768 and 345 frames on the 48 GiB
+M3 Max. It used the cached Q8 transformer, Turbo 4 v1.2 768p adapter,
+BF16 activations, split projections and 42 synthetic prompt tokens
+(104,008 rows). The other 49 blocks' packed weights and modulation tables
+were omitted. The temporary pool started empty.
+
+| Operation | New buffers | Reuses | New GiB | Peak live GiB | Pooled GiB at end |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Attention normalization and modulation | 2 | 0 | 2.0830 | 2.0830 | 1.0415 |
+| Q/K/V projections and rotary embeddings | 9 | 16 | 6.5215 | 6.6927 | 3.3970 |
+| Grouped attention | 4 | 1 | 0.6943 | 7.2904 | 2.7027 |
+| Attention output and residual | 1 | 7 | 1.0415 | 8.7757 | 9.2988 |
+| Feed-forward normalization and modulation | 0 | 2 | 0.0000 | 3.1245 | 8.2573 |
+| Feed-forward weight expansion | 1 | 1 | 0.2871 | 2.5136 | 8.1138 |
+| Feed-forward projections and SwiGLU | 19 | 125 | 3.1101 | 4.8031 | 10.1823 |
+| Feed-forward residual | 1 | 0 | 1.0415 | 4.5966 | 13.7375 |
+
+Peak live includes temporary tensors carried into each operation.
+The trace counts each storage allocation once, including when several
+tensor views share it. A buffer returns to the pool when the last view
+drops. Previously submitted Metal commands can still reference it.
+These totals exclude the input, weight uploads and Metal's own workspace.
+
+The allocator served 189 temporary requests with 37 new buffers and 152
+reuses. At the first live peak, 8.7757 GiB was live and 1.5646 GiB was
+pooled. After the attention residual, 9.2988 GiB was pooled. The
+feed-forward operations still allocated another 4.4387 GiB. At block
+exit the 1.0415 GiB output and 13.7375 GiB in the pool accounted for all
+14.7790 GiB. The final pool size matched the allocator's independent count.
+
+Replaying these same lifetimes with the smallest sufficient free buffer
+gave 9.7230 GiB of capacity, a simulated reduction of 5.0560 GiB (34.2%).
+The simulation preserves the full capacity of each returned buffer. It
+does not model subsequent blocks, command timing or physical memory
+reclamation. The [paired test](#h3-best-fit-buffer-reuse) measures the
+change in process memory and execution time.
+
+Block 0 took 36.664 s and all 559,147,008 outputs were finite. Metal
+allocations rose from 3.9565 to 19.7272 GiB. The block uploaded 0.4038 GiB
+of weights separately. The process peaked at 19.710 GiB. The 53.99 s
+test kept normal pressure, at least 19.64 GiB free plus file-backed and
+93.18 GiB free disk. Swap stayed at 153.69 MiB with zero observed probe
+swap-ins. No denoising pass, decoding or export ran.
+
+### H3 best-fit buffer reuse
+
+The [comparison](minimax_h3/README.md#compare-exact-size-and-best-fit-reuse)
+ran isolated block 0 twice in separate processes on the 48 GiB M3 Max.
+Both runs used the same 1344×768, 345-frame layout with 42 synthetic text
+tokens, 104,008 rows, the 768p Turbo 4 v1.2 adapter, Q8 weights and split
+CPU/GPU projections. The test used the cached files offline and omitted
+the other 49 main blocks.
+
+| Measurement | Exact size | Best fit |
+| --- | ---: | ---: |
+| Temporary capacity (GiB) | 14.7790 | 9.7230 |
+| Peak live tensor data in the pool (GiB) | 8.7757 | 8.7757 |
+| New buffers | 37 | 11 |
+| Reuses | 152 | 178 |
+| Metal before block (GiB) | 3.9565 | 3.9565 |
+| Metal after block (GiB) | 19.7272 | 14.6711 |
+| Process peak through block completion (GiB) | 19.710 | 14.952 |
+| Block time (s) | 37.915 | 36.623 |
+
+All 559,147,008 output words were finite and matched bit for bit, including
+the sign bit. Best-fit reuse saved 5.0560 GiB of temporary capacity (34.2%)
+and 4.758 GiB of peak process memory through block completion (24.1%).
+The feed-forward stage served all 149 temporary requests from existing
+buffers. The single timing pair cannot establish a sustained speed change.
+
+An initial trial also used best fit during setup. That raised the pre-block
+Metal allocation from 3.9565 to 4.4407 GiB. The final implementation confines
+best fit to the main denoising blocks so small setup tensors keep exact-size
+allocations. The table reports the final implementation.
+
+The pair took 109.68 s. The exact-size process reached 19.711 GiB including
+the subsequent reference file write. The monitor observed normal pressure,
+at least 19.63 GiB free plus file-backed, at least 92.11 GiB free disk
+and no swap growth. The temporary reference was removed. No full denoising
+pass, video decoding or export ran. Full-residency memory remains unverified.
+
+### H3 full residency with best-fit reuse
+
+The [live test](minimax_h3/README.md#check-full-transformer-residency)
+ran with best-fit reuse at 1344×768, 345 frames and 42 synthetic prompt
+tokens (104,008 total). It loaded the packed Q8 weights for all 50 blocks
+and the cached Turbo 4 v1.2 768p adapter. After input projection the process
+footprint was 24.539 GiB. The live monitor polled every 10 ms.
+
+At 23.15 s overall, macOS raised a memory pressure warning during block 0.
+The monitor stopped the child at a process footprint of 30.465 GiB.
+H3 reported 17.680 GiB compressed and 0 MiB read back from swap. The
+4 GiB reserve and the 50 GiB disk floor did not trigger the stop.
+
+Two seconds after exit, pressure was normal, free plus file-backed memory
+was 38.15 GiB and free disk was 93.13 GiB. System swap grew from 145.69
+to 411.75 MiB. The 266.06 MiB increase exceeded the 256 MiB stop threshold
+by the post-exit sample. A follow-up check showed no further swap-outs.
+
+The run started with 37.76 GiB available versus 33.97 GiB in the
+[previous live test](#h3-live-memory-pressure-test). Neither run finished
+block 0. The footprints at the two warnings cannot establish peak savings.
+The [isolated block comparison](#h3-best-fit-buffer-reuse) remains the
+direct measurement of allocator savings. No further blocks, denoising
+pass, decoding or video export ran.
+
+### H3 experimental pressure limits
+
+The [experimental test](minimax_h3/README.md#experimental-pressure-limits-for-block-0)
+loaded the cached Q8 weights for all 50 blocks with the Turbo 4 v1.2 768p
+adapter on the 48 GiB M3 Max. It used best-fit reuse, 1344×768, 345 frames,
+42 synthetic prompt tokens and no references (104,008 tokens in total).
+The test started with 37.97 GiB of free plus file-backed memory.
+
+| Event | Elapsed (s) | H3 footprint (GiB) | H3 compressed (GiB) | System swap used (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Projected input ready | 22.468 | 24.539 | 10.808 | 0.371 |
+| First warning | 24.231 | 32.680 | 17.027 | 0.371 |
+| Warning after 1.003 s | 25.234 | 33.368 | 23.770 | 1.906 |
+| System swap growth stop | 25.382 | 33.368 | 23.769 | 2.381 |
+
+The child stopped 2.914 s into block 0 with a measured process peak of
+33.561 GiB. The system swap growth reached 2 GiB after only 1.151 s of
+warning pressure. H3 had read 0 MiB from swap. The last sample reported
+7.87 GiB of free plus file-backed memory and 91.13 GiB of free disk.
+
+Two seconds after exit, pressure was normal and 40.40 GiB was available.
+System swap usage had fallen to 857.50 MiB from roughly 2.38 GiB at
+the stop. The pretest value was 379.69 MiB. Cumulative system swap-outs
+reached 2,175.19 MiB by the post-exit sample and then stayed stable at
+the follow-up check. These counters cannot attribute writes to individual
+apps or establish how much H3 would have read back later. The run did
+not establish whether streaming is necessary. No further blocks, full
+denoising pass, decoding or video export ran.
+
+### H3 app memory observations
+
+The [app monitoring test](minimax_h3/README.md#monitor-other-apps-during-block-0)
+used the same cached 768p Turbo 4 adapter, Q8 transformer and best-fit
+allocator at 1344×768 and 345 frames. All 50 blocks were loaded. The 42
+synthetic prompt tokens brought the sequence to 104,008 tokens. Net swap
+growth was limited to 8 GiB. Cumulative system swap-outs were logged.
+
+Block 0 started at 22.332 s. Warning pressure started at 24.747 s and
+lasted 15.003 s. The watchdog stopped the test at 39.749 s, 17.417 s
+into the block. H3 peaked at 33.760 GiB of process footprint and recorded
+0 MiB of swap-ins. At the stop, 7.63 GiB was free plus file-backed and
+92.11 GiB of disk space was available.
+
+| Time from launch (s) | Observation | Cumulative system swap-outs (MiB) |
+| ---: | --- | ---: |
+| 22.166 | Before block 0 | 0 |
+| 24.747 | First warning | 0 |
+| 25.748 | Warning after 1 s | 119.62 |
+| 26.753 | Warning after 2 s | 524.62 |
+| 39.749 | Warning timeout | 524.62 |
+
+Summed resident memory for 85 monitored app processes fell by 522.5 MiB
+before block 0, before any recorded swap-outs. One process later dropped
+out of the sample. Comparing only the remaining 84 processes, the last
+pre-stop reading was 3,660.2 MiB versus their 4,193.4 MiB baseline.
+Shared pages may contribute more than once. Neither the resident memory
+change nor H3's lack of swap-ins identifies whose pages were written.
+
+Two seconds after exit, pressure was normal and 40.58 GiB was available.
+Swap usage was 822.00 MiB versus 657.44 MiB initially. No further swap-outs
+were observed on follow-up. The run did not complete block 0 or measure
+later weight access. No further main blocks, decoding or export ran.
+
+### H3 full residency with warning logging
+
+The [app monitoring test](minimax_h3/README.md#monitor-other-apps-during-block-0)
+completed block 0 with all 50 blocks' packed weights loaded on the 48 GiB
+M3 Max. The run used the cached Q8 transformer, 768p Turbo 4 v1.2 adapter,
+best-fit reuse, 1344×768 at 345 frames and 42 synthetic prompt tokens
+(104,008 rows). Warning pressure was logged without a timeout. All other
+app monitoring limits stayed active.
+
+| Metric | Result |
+| --- | ---: |
+| Block 0 execution | 37.084 s |
+| Total including setup, cleanup and follow-up | 62.04 s |
+| Process footprint before block 0 | 24.539 GiB |
+| Process peak | 35.252 GiB |
+| H3 compressed memory at block completion | 19.206 GiB |
+| Minimum free plus file-backed memory | 5.66 GiB |
+| Minimum free disk | 92.08 GiB |
+| H3 swap-ins | 0 MiB |
+| System swap-outs | 61.94 MiB |
+| System swap usage before and after | 733.94 to 771.88 MiB |
+
+All 559,147,008 output values were finite. The block took 0.461 s longer
+than in the [isolated best-fit run](#h3-best-fit-buffer-reuse). This pair
+does not establish a sustained speed difference. Warning pressure began
+at 28.339 s and cleared at 59.614 s during cleanup. Two seconds after exit
+pressure was normal and 40.67 GiB was available.
+
+The parent sampled 86 app processes. One was no longer observable before
+block 0. Summed resident memory for the 85 matched processes fell from
+3,865.7 MiB before setup to 3,580.3 MiB just before block 0 and 3,555.2 MiB
+near completion. The same processes accounted for 3,555.3 MiB after exit.
+Shared pages may appear more than once. The measurements cannot attribute
+swap writes to specific apps.
+
+The test used only the first block's weights for main transformer computation.
+The result leaves later weight access, sustained paging and full-pass timing
+unverified. No other main blocks, media decoding or export ran.
+
+### H3 five consecutive blocks
+
+The [five-block benchmark](minimax_h3/README.md#run-five-consecutive-blocks)
+ran on the 48 GiB M3 Max with the Q8 weights of all 50 main blocks loaded.
+The test used best-fit reuse, the cached 768p Turbo 4 v1.2 adapter,
+1344×768 at 345 frames and 42 synthetic text tokens (104,008 rows).
+Each block consumed the preceding output. All five outputs had the expected
+shape and all 559,147,008 BF16 values in each output were finite.
+
+| Block | Computation (s) | Process footprint at end (GiB) | Process peak so far (GiB) | H3 swap-ins so far (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 37.486 | 34.626 | 34.923 | 0 |
+| 1 | 39.572 | 36.016 | 36.318 | 0 |
+| 2 | 39.024 | 36.016 | 36.510 | 0 |
+| 3 | 39.995 | 36.016 | 36.510 | 0 |
+| 4 | 38.985 | 36.017 | 36.510 | 0 |
+
+The blocks took 195.062 s in total, averaging 39.012 s. The full test took
+220.73 s including setup, output checks, cleanup and observation after exit.
+The process peak stabilized by block 2. At the end of block 4 macOS reported
+20.369 GiB compressed for H3. These measurements cover the first five
+blocks only. The test skipped blocks 5–49, output heads and media generation.
+
+The monitor logged warning pressure from 55.201 s to 218.296 s. System
+swap-outs reached 1,072.50 MiB early in block 1 and stayed there through
+the post-exit check. System swap usage started at 755.88 MiB, peaked at
+1.778 GiB and settled at 1,019.81 MiB two seconds after exit. Pressure
+returned to normal during cleanup. Free plus file-backed memory reached
+a minimum of 5.27 GiB and recovered to 40.98 GiB. Free disk stayed at
+or above 91.07 GiB.
+
+The parent tracked 86 app processes at startup and matched 82 near the
+end of block 4. For those same 82 processes, summed resident memory
+fell from 3,569.1 to 3,333.6 MiB. Shared pages may count more than once.
+These counters cannot attribute swap writes to specific applications.
+
+### H3 monitored denoising pass
+
+The [single-pass test](minimax_h3/README.md#run-one-denoising-pass-with-app-monitoring)
+used the same 48 GiB M3 Max, cached Q8 weights, Turbo 4 adapter, best-fit
+buffer pool and 104,008-token input as the five-block test. It loaded all
+50 main blocks at 1344×768 and 345 frames. Block 0 took 37.144 s and
+produced finite output. At 95.194 s, during block 1, macOS reported
+critical memory pressure after 40.361 s at warning pressure. The watchdog
+stopped the test immediately. The run did not reach the output heads,
+decoding or export. There is no full-pass timing from this run.
+
+| Counter | Observation |
+| --- | ---: |
+| Peak H3 footprint | 36.290 GiB |
+| H3 compressed memory at stop | 21.922 GiB |
+| H3 swap-ins | 0 MiB |
+| System swap-outs | 737.12 MiB |
+| System swap usage at start / highest logged sample | 0.650 / 1.362 GiB |
+| Free plus file-backed memory at stop | 5.71 GiB |
+| Free disk at stop | 92.06 GiB |
+
+The peak H3 footprint matched the earlier five-block run at the same
+point in block 1. The system pressure level differed. The last app sample
+before the stop matched 83 of 84 original processes. Their summed resident
+memory fell from 3,470.2 to 3,331.6 MiB. Shared pages can count more than
+once. These measurements do not identify which processes wrote to swap.
+Two seconds after exit, pressure was normal, free plus file-backed memory
+was 41.13 GiB and system swap usage was 1,160.50 MiB.
+
+### H3 pass with pressure logging only
+
+The [single-pass benchmark](minimax_h3/README.md#run-one-denoising-pass-with-app-monitoring)
+used `H3_MEMORY_PROBE=log-pressure-pass` on the same 48 GiB M3 Max with
+all 50 Q8 blocks preloaded, best-fit buffer reuse, Turbo 4, 1344×768 at
+345 frames and 42 synthetic prompt tokens. It completed blocks 0–33.
+The 34 blocks averaged 42.75 s each. Blocks 10–33 averaged 43.76 s.
+The watchdog stopped the run at 1,509.890 s during block 34 because
+the H3 task reached the 64 MiB cumulative swap-in limit. The test did
+not reach the output heads, decoding or export.
+
+| Elapsed time (s) | Cumulative H3 swap-ins (MiB) |
+| ---: | ---: |
+| 858.479 | 1.44 |
+| 1,344.914 | 3.16 |
+| 1,476.856 | 51.83 |
+| 1,509.890 | 66.77 |
+
+macOS reported warning pressure from 54.952 s to 470.601 s and normal
+pressure thereafter. No critical pressure was observed. Peak H3 footprint
+was 36.509 GiB. The lowest logged free plus file-backed memory was
+5.38 GiB and the lowest logged free disk space was 91.05 GiB. System
+swap usage peaked at a logged 2.345 GiB. System swap-outs totaled
+1,834.19 MiB. The task counter measures swap-ins attributed to H3.
+It does not identify the source of the system swap-outs.
+
+The final sample before the stop matched 80 of 84 initial app processes.
+Their summed resident memory rose from 3,286.5 to 3,401.4 MiB. Shared
+pages may count more than once. Two seconds after exit, pressure was
+normal and free plus file-backed memory was 40.66 GiB.
+
+### H3 completed pass with sustained swap monitoring
+
+The [sustained swap benchmark](minimax_h3/README.md#monitor-sustained-swap-reads-during-one-pass)
+completed the first of four Turbo 4 steps on the 48 GiB M3 Max.
+It preloaded all 50 Q8 transformer blocks, used best-fit buffer reuse
+and ran the cached 768p Turbo 4 v1.2 adapter at 1344×768 and 345 frames.
+The 104,008 rows included 42 synthetic prompt tokens and no references.
+All 50 blocks ran in order. Both output heads ran. All 9,870,336 video
+and 36,800 audio latent values were finite after the update.
+
+| Measurement | Result |
+| --- | ---: |
+| Denoising step including both heads | 2,195.97 s |
+| Total including setup, cleanup and observation | 2,220.59 s |
+| Mean block time including a Metal wait at each boundary | 43.90 s |
+| Peak H3 footprint | 36.646 GiB |
+| Lowest free plus file-backed memory | 4.76 GiB |
+| Minimum disk space available | 92.06 GiB |
+| H3 swap-ins at step completion / after cleanup | 490.03 / 490.06 MiB |
+| System swap-outs | 935.94 MiB |
+| Peak system swap usage | 1.228 GiB |
+
+Seven sampling intervals reached 16 MiB/s of H3 swap-ins. The highest
+rate was 168.56 MiB/s. The longest streak was two intervals. Neither
+the five-interval stop nor the 1 GiB total limit triggered. Blocks 10–34
+averaged 44.57 s and blocks 35–49 averaged 44.79 s. These timings include
+the observed paging activity and do not isolate its cost.
+
+macOS reported normal and warning pressure. The final sample before
+step completion matched 72 of the original 83 app processes. Their
+summed resident memory fell from 3,359.0 to 3,214.2 MiB. Shared pages
+may count more than once. The readings cannot attribute system swap
+writes to individual apps. Two seconds after exit, pressure was normal
+and free plus file-backed memory was 41.46 GiB.
+
+This result covers a single step. It excludes text encoding, later
+denoising steps, decoding and export.
+
+### H3 full-length video VAE decode
+
+The [isolated decoder benchmark](minimax_h3/README.md#benchmark-the-full-length-video-decoder)
+ran on the 48 GiB M3 Max with the cached H3 video VAE and Metal. The
+test used 9,870,336 synthetic normal values generated with seed 0.
+The decoder assembled 20 overlapping chunks into 345 frames at 1344×768.
+It produced 1,424,424,960 BGRA bytes in memory. All color values were
+finite before quantization. All pixels had opaque alpha, each frame had
+spatial variation and no adjacent frames were identical. The Metal buffer
+pool held zero recycled bytes after trimming.
+
+| Measurement | Result |
+| --- | ---: |
+| Video decoding and frame assembly | 457.195 s |
+| Total including setup, validation, cleanup and observation | 463.91 s |
+| Peak process footprint | 7.006 GiB |
+| Minimum free plus file-backed memory | 33.81 GiB |
+| Minimum available disk space | 92.03 GiB |
+| H3 swap-ins | 0 MiB |
+| System swap-outs | 0 MiB |
+
+Pressure stayed normal. At the end of decoding, 73 of the original
+75 app processes still matched the baseline. Their summed resident memory
+fell from 3,311.9 to 3,307.1 MiB. Shared pages may count more than once.
+Two seconds after exit, free plus file-backed memory was 40.77 GiB.
+
+This run tested the decoder independently of denoising, audio and export.
+The synthetic input does not establish visual quality or peak memory
+for a complete generation.

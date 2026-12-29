@@ -55,6 +55,256 @@ and exercise all audio and video output heads for both PDD variants. The
 tests print SHA-256 digests for same-machine comparisons. They perform no
 diffusion sampling or video export.
 
+### Staged memory benchmark
+
+Use a release build with the base transformer and the 768p Turbo 4 adapter
+in the local cache. Run this test by itself from the workspace root.
+
+```sh
+H3_MEMORY_PROBE=1 cargo test --release --locked --offline -p minimax_h3 --lib -- \
+  --exact dit::memory::staged --ignored --nocapture --test-threads=1
+```
+
+Each stage runs in a new process with synthetic inputs at 1344×768 and
+real Turbo 4 weights. After transformer block 0 and the video output
+projection, the test keeps the recycled buffers for the next input
+projection. It records the peak after the tiled input calculation, then
+repeats the calculation with the original full matrices in the same process.
+It checks every projected video and audio input for exact BF16 agreement.
+The first stage also compares both output heads on shorter inputs.
+
+The [memory estimates](../BASELINE.md#h3-input-projection-memory) add the
+resident weights and modulation tables of the other 49 blocks to each
+measured process peak. The benchmark skips diffusion sampling, decoding
+and export. The CLI limits still apply.
+
+The test checks memory pressure, swap and disk space every 100 ms. It stops
+if macOS reports elevated pressure, swap grows by 256 MiB, free disk space
+falls below 50 GiB or the test exceeds five minutes. It also checks for
+4 GiB of spare memory using free and file-backed pages, with an additional
+allowance for upcoming allocations. File-backed pages may take time to reclaim.
+
+### Check full transformer residency
+
+Run the following command to preload the packed weights for all 50 blocks,
+prepare the modulation tables and project the input at 1344×768 and 345
+frames. This uses the cached Turbo 4 adapter and 42 synthetic text tokens.
+It skips the text encoder, media decoders and export.
+
+```sh
+H3_MEMORY_PROBE=resident cargo test --release --locked --offline -p minimax_h3 --lib -- \
+  --exact dit::memory::staged --ignored --nocapture --test-threads=1
+```
+
+The test requires another 15 GiB for working buffers plus the 4 GiB reserve
+before running block 0. It checks the block output for finite values and
+exits. A safety stop returns a nonzero status. See the
+[measured headroom](../BASELINE.md#h3-full-transformer-residency).
+
+Set `H3_MEMORY_PROBE=pass` in the same command to continue through the
+remaining 49 blocks and both output heads if the checks pass. This mode
+runs only the first of four denoising steps. The five-minute time limit
+increases to 40 minutes total after the first block passes the checks.
+All other safeguards remain active.
+
+For a single-block test under live memory pressure, set
+`H3_MEMORY_PROBE=live` in the same command. This mode logs the 15 GiB
+workspace estimate and permits block 0 to start with less headroom.
+It keeps the 4 GiB reserve, pressure, disk, swap growth and five-minute
+limits. It polls every 10 ms and also stops at 64 MiB of swap-ins by the
+probe or 256 MiB of system-wide page-outs to swap. These are cumulative
+stop thresholds. Counters can lag and paging can continue after exit.
+This mode cannot continue to block 1. See the [live test result](../BASELINE.md#h3-live-memory-pressure-test).
+
+### Experimental pressure limits for block 0
+
+Use `H3_MEMORY_PROBE=experimental` in the residency command to allow a
+brief macOS memory warning while executing only block 0. This mode can
+cause substantial paging and slow other applications. It leaves the
+ordinary CLI and the other benchmark modes unchanged.
+
+The monitor samples every 10 ms. It stops at 15 consecutive seconds of
+warning pressure. Normal pressure resets the timer. Critical or unknown
+pressure stops the test immediately. The following limits stay active
+during a warning.
+
+- Keep 2 GiB of free and file-backed memory and 50 GiB of free disk.
+- Stop if net system swap usage grows by 2 GiB or cumulative system
+  swap-outs reach 2 GiB since the test started.
+- Stop if the child reads 64 MiB from swap or the test reaches five minutes.
+- Stop if the system counters cannot be read.
+
+The test logs pressure, compression, swap totals and rates each second
+and on pressure changes. A nonzero exit can indicate a safety stop. See
+the [experimental result](../BASELINE.md#h3-experimental-pressure-limits).
+The process swap-in counter measures reads. It does not identify the
+owner of pages that macOS writes to swap.
+
+### Monitor other apps during block 0
+
+Use `H3_MEMORY_PROBE=apps` in the residency command to allow up to 8 GiB
+of net system swap growth. Cumulative system swap-outs are logged only.
+The monitor logs warning pressure for as long as it lasts. Critical or
+unknown pressure still stops the test immediately. The 64 MiB H3 swap-in
+limit, 2 GiB memory reserve, 50 GiB disk floor and five-minute timeout
+remain active. This mode can slow other apps. It runs at most one main
+block.
+
+The parent samples the current user's running app bundles before the run,
+about every 250 ms during it and two seconds after exit. The local log
+includes app names. It aggregates smaller apps, lists Codex separately
+from ChatGPT and excludes processes started after the baseline. Each row
+reports the number of matching processes, resident memory, the original
+resident memory of those same processes and their current footprint.
+Process start times protect against PID reuse. Shared pages can appear
+in multiple resident sets. A fall in resident memory cannot identify
+which pages went to swap. See the [completed block](../BASELINE.md#h3-full-residency-with-warning-logging)
+and the [earlier run with a 15-second warning timeout](../BASELINE.md#h3-app-memory-observations).
+
+### Run five consecutive blocks
+
+The [five-block test](../BASELINE.md#h3-five-consecutive-blocks) uses the
+same cached weights and app monitoring limits as `apps`.
+
+```sh
+H3_MEMORY_PROBE=five cargo test --release --locked --offline -p minimax_h3 --lib -- \
+  --exact dit::memory::staged --ignored --nocapture --test-threads=1
+```
+
+The test preloads all 50 main blocks and runs blocks 0 through 4 once
+at 1344×768 and 345 frames. Each block receives the preceding output and
+shares the same best-fit buffer pool. The timer waits for Metal to finish.
+Between blocks, the test checks the output shape and every value for
+finiteness. Those checks are outside the individual block timings.
+The test exits before block 5, the output heads, decoding and export.
+The five-minute timeout covers the entire run, including setup.
+
+### Run one denoising pass with app monitoring
+
+```sh
+H3_MEMORY_PROBE=apps-pass cargo test --release --locked --offline -p minimax_h3 --lib -- \
+  --exact dit::memory::staged --ignored --nocapture --test-threads=1
+```
+
+This test uses the same input, full weight preload, best-fit buffer reuse
+and live memory safeguards as the five-block test. It allows five minutes
+for setup and block 0. After block 0, it checks for finite output and
+requires 1 GiB of headroom above the 2 GiB reserve. The time limit then
+increases to 40 minutes total, including setup.
+
+The test waits for Metal at each block boundary and checks that all 50
+blocks ran in order. It applies both output heads and checks the size and
+finiteness of the updated video and audio latents. It stops after the
+first of four Turbo 4 steps. It skips text encoding, decoding and export.
+
+For an opt-in experiment, set `H3_MEMORY_PROBE=log-pressure-pass` in the
+same command. This mode logs both warning and critical pressure for any
+duration. The machine can become unresponsive even if H3 reads no data
+from swap. Unknown pressure levels still stop the run. The 64 MiB H3
+swap-in limit, 8 GiB net system swap growth limit, 2 GiB memory reserve,
+50 GiB disk floor, app sampling and overall time limits remain active.
+`apps-pass` still stops immediately at critical pressure.
+
+### Monitor sustained swap reads during one pass
+
+```sh
+H3_MEMORY_PROBE=sustained-pass cargo test --release --locked --offline -p minimax_h3 --lib -- \
+  --exact dit::memory::staged --ignored --nocapture --test-threads=1
+```
+
+This experiment uses the same single Turbo 4 step and safeguards as
+`log-pressure-pass` with two changes to the H3 swap-in check. It stops
+if the H3 task reads at least 16 MiB/s from swap in each of five
+consecutive one-second intervals. It also stops if the H3 task reads
+1 GiB in total, even if each burst is brief. The monitor checks the
+total on every poll. Each rate uses the actual elapsed time between
+samples at least one second apart. A lower rate resets the count.
+System-wide swap reads and changes in pressure do not affect the count.
+These thresholds are experimental. Critical pressure can persist for
+the rest of the test and other apps can slow down.
+
+### Benchmark the full-length video decoder
+
+```sh
+H3_MEMORY_PROBE=vae cargo test --release --locked --offline -p minimax_h3 --lib -- \
+  --exact dit::memory::staged --ignored --nocapture --test-threads=1
+```
+
+The isolated test verifies only the cached video VAE. It uses seed 0 to
+draw 9,870,336 synthetic normal values for 345 frames at 1344×768.
+The timer covers the production decoder, including tile assembly and
+conversion to BGRA. Only the total run time includes setup and final
+frame checks. The decoder checks for finite channels. The test checks
+the output size, opaque alpha, pixel variation within each frame and
+differences between adjacent frames. The frames stay in memory. The
+test skips text encoding, denoising, audio and export.
+
+This mode uses the app monitoring and resource limits of
+`sustained-pass` with a single 15-minute timeout for the decoder
+process, including setup and validation. The parent samples the other
+apps again two seconds after exit. See the
+[full-length decoder results](../BASELINE.md#h3-full-length-video-vae-decode).
+
+### Profile transformer block 0
+
+Use the same cached files and resource limits to time just the 345-frame
+case. This mode skips the other stages and both projection comparisons.
+
+```sh
+H3_MEMORY_PROBE=profile cargo test --release --locked --offline -p minimax_h3 --lib -- \
+  --exact dit::memory::staged --ignored --nocapture --test-threads=1
+```
+
+The [profile](../BASELINE.md#h3-block-0-profile) reports elapsed time,
+call counts and the shortest and longest call for each operation. The
+test waits for Metal at each timing boundary. These waits can affect
+overlap and throughput. The profiler is present only in test builds.
+
+### Trace temporary buffers in block 0
+
+Use the same cached files as the timing profile. Run from the workspace root.
+
+```sh
+H3_MEMORY_PROBE=allocator cargo test --release --locked --offline -p minimax_h3 --lib -- \
+  --exact dit::memory::staged --ignored --nocapture --test-threads=1
+```
+
+This mode runs only block 0 of the main transformer at 1344×768 and
+345 frames. It keeps the isolated block's memory preflight and the live
+test's 10 ms polling, paging limits, 4 GiB reserve, pressure check, 50 GiB
+disk floor and five-minute timeout. It skips the other 49 main blocks,
+the output heads, media decoding and export.
+
+The [allocator trace](../BASELINE.md#h3-block-0-buffer-allocations)
+counts temporary storage from allocation until the last tensor view drops.
+It reports new and reused buffers by operation and checks the final pool
+size against the real allocator. Weight uploads and the input already
+present at the start are outside the temporary totals. During a main
+denoising block the Metal pool chooses the smallest available buffer
+that fits. Setup, text refinement and decoding retain exact-size reuse
+so a small long-lived tensor cannot hold a large scratch buffer.
+Tensor views use their logical dimensions and share the original capacity.
+After the last view drops, the entire buffer returns to the pool. The test
+checks the measured capacity against a separate replay of the requests.
+
+### Compare exact-size and best-fit reuse
+
+Run the [paired benchmark](../BASELINE.md#h3-best-fit-buffer-reuse) with
+the same cached files and safeguards.
+
+```sh
+H3_MEMORY_PROBE=compare cargo test --release --locked --offline -p minimax_h3 --lib -- \
+  --exact dit::memory::staged --ignored --nocapture --test-threads=1
+```
+
+Two child processes run the same isolated block sequentially. The first
+uses the previous exact-size policy and saves a 1.04 GiB BF16 reference in
+the temporary directory. The second uses best-fit reuse and compares every
+output word in 1 MiB chunks. The parent removes the reference on exit,
+including after a child safety stop. The comparison requires 52 GiB free
+before each child starts, keeps the 50 GiB floor during execution, and
+shares the five-minute time limit. Timing excludes the file comparison.
+
 ## Checkpoints
 
 **A full installation is large.** The standalone project budgeted about
@@ -151,11 +401,17 @@ canvases produced visible artifacts in some adapter runs.
   the default `metal` feature can parse options and run offline policy tests.
 - The two axes and `--ref-edge` must be multiples of 32. The canvas limit is
   1344×768 by area. Requests accept 22–345 frames, 2–101 schedule points,
-  at most 16,384 conditioning tokens and 65,536 joint tokens. The parser
-  checks the minimum budget using the rounded frame count. Generation then
-  decodes references and checks the exact budget using only the tokenizer
-  before fetching adapters or model shards. `--download-only` skips these
-  generation checks.
+  at most 16,384 conditioning tokens and, by default, 65,536 joint tokens.
+- `--max-tokens N` sets the joint budget for one request (1–131,072).
+  It counts video, audio, the prompt and reference media together. At
+  1344×768 and 345 frames, the output needs 103,966 tokens. With 42 prompt
+  tokens and no references the minimum budget is 104,008. Larger budgets
+  are experimental. This option does not reserve memory or enable the
+  benchmark safeguards. The frame and conditioning limits still apply.
+- The parser checks the minimum budget using the rounded frame count.
+  Generation then decodes references and checks the exact budget with the
+  tokenizer before fetching adapters or model shards. `--download-only`
+  skips these generation checks.
 - `--cache-threshold 0.08` enables approximate reuse of intermediate residuals.
   This can change both sound and motion. The default is zero. `MEM=1` logs
   Metal allocations. `H3_GPU_ONLY=1` disables split CPU/GPU projections.

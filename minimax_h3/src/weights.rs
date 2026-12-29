@@ -132,6 +132,29 @@ impl Weights {
             metadata,
         }
     }
+    // The memory probe runs block 0. Count the weights that production
+    // retains for blocks 1..49 without making those allocations.
+    #[cfg(test)]
+    pub fn remaining_block_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with("transformer_blocks.")
+                    && !key.starts_with("transformer_blocks.0.")
+                    && !key.ends_with("adaln_proj.linear.weight")
+            })
+            .map(|(_, entry)| {
+                let elements = entry.shape.iter().product::<usize>() as u64;
+                if entry.shape.len() == 2 {
+                    // projection() also packs unconverted transformer matrices.
+                    elements / 32 * 36
+                } else {
+                    elements * 2
+                }
+            })
+            .sum()
+    }
+
     pub fn has(&self, k: &str) -> bool {
         self.entries.contains_key(k)
     }
@@ -148,6 +171,8 @@ impl Weights {
     }
 
     pub fn read_uncached(&self, k: &str) -> Tensor {
+        #[cfg(test)]
+        let _timer = crate::gpu::profile::section("weight loading");
         let e = &self.entries[k];
         Tensor::upload(
             if e.q8 {
@@ -183,6 +208,35 @@ impl Weights {
     pub fn linear(&self, x: &Tensor, k: &str) -> Tensor {
         self.projection(k)(x)
     }
+    fn packed<'a>(&self, key: &str, entry: &'a Entry) -> &'a Tensor {
+        entry.packed.get_or_init(|| {
+            let raw = self.read_uncached(key);
+            if entry.q8 { raw } else { quant::pack(raw) }
+        })
+    }
+
+    // The ordinary path populates these same caches on first use. The
+    // AdaLN matrix streams once during setup and is never a resident weight.
+    #[cfg(test)]
+    pub fn preload_block(&self, index: usize) {
+        let prefix = format!("transformer_blocks.{index}.");
+        let mut matrices = 0;
+        let mut norms = 0;
+        for (key, entry) in &self.entries {
+            if !key.starts_with(&prefix) || key.ends_with("adaln_proj.linear.weight") {
+                continue;
+            }
+            if entry.shape.len() == 2 {
+                self.packed(key, entry);
+                matrices += 1;
+            } else {
+                self.get(key);
+                norms += usize::from(key.ends_with(".weight"));
+            }
+        }
+        assert_eq!((matrices, norms), (6, 4), "incomplete block {index}");
+    }
+
     // Keep the expanded matrix alive for the duration of a tiled projection.
     pub fn projection<'a>(&'a self, k: &str) -> impl Fn(&Tensor) -> Tensor + use<'a> {
         let bias = format!("{k}.bias");
@@ -197,11 +251,7 @@ impl Weights {
             let w = self.read_uncached(&key);
             if e.q8 { quant::expand(&w) } else { w }
         } else if e.q8 || k.starts_with("transformer_blocks.") {
-            let packed = e.packed.get_or_init(|| {
-                let raw = self.read_uncached(&key);
-                if e.q8 { raw } else { quant::pack(raw) }
-            });
-            quant::expand(packed)
+            quant::expand(self.packed(&key, e))
         } else {
             self.get(&key).clone()
         };

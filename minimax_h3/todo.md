@@ -11,10 +11,12 @@ The base model, LightX2V Turbo 4, LightX2V Turbo 8 and PDD have the same limits.
 - The [parser](src/lib.rs) accepts 22 to 345 frames.
 - The parser rounds the frame count up to the next permitted value of `17n + 5`.
   For example, a request for 120 frames gives 124 frames (5.17 s).
-- The [total token limit](src/types.rs) is 65,536 tokens for video, audio, the prompt and all reference media.
+- The [default limit](src/types.rs) is 65,536 tokens for video, audio, the prompt and all reference media.
+- Use `--max-tokens N` to set the limit for one request. The maximum value is 131,072.
+- An increase in the limit does not increase the available memory.
 - The total includes a maximum of 16,384 conditioning tokens.
 
-The table gives the calculated limits for a short prompt without reference media.
+The table gives the calculated limits for a short prompt without reference media at the default setting.
 The last column gives the total token limit minus the tokens for the output video and audio.
 A longer prompt or reference media can decrease the maximum frame count.
 
@@ -29,7 +31,7 @@ A longer prompt or reference media can decrease the maximum frame count.
 | 512 × 288 | 345 | 14.38 | 49,698 |
 
 At 1344 × 768, 345 frames need 103,966 tokens before the addition of the prompt.
-At this resolution, a request for 210 frames gives 226 frames and exceeds the total token limit.
+At this resolution, a request for 210 frames gives 226 frames and exceeds the default token limit.
 
 ## Test preparation
 
@@ -50,7 +52,7 @@ At this resolution, a request for 210 frames gives 226 frames and exceeds the to
 ## 2. Investigate clips with more than 345 frames
 
 The calculations below exclude the limit of 345 frames.
-They include the total token limit and the permitted frame intervals.
+They include the default token limit and the permitted frame intervals.
 These values are estimates. Tests are necessary to show which durations the model can generate.
 
 | Resolution (pixels) | Calculated frames | Duration at 24 fps (s) |
@@ -63,7 +65,9 @@ These values are estimates. Tests are necessary to show which durations the mode
 - [ ] Check the [transformer](src/dit.rs) and the [video decoder](src/video.rs) for other limits on the frame count.
 - [ ] Estimate the memory necessary for 362 frames at 512 × 288.
 - [ ] Test the frame limit and the token limit separately.
-- [ ] Estimate the memory necessary for 103,966 tokens before you consider an increase to the total token limit.
+- [x] Estimate the [memory necessary for 103,966 output tokens and 42 prompt tokens](../BASELINE.md#h3-input-projection-memory).
+- [ ] Decrease the memory necessary for the [test with all 50 blocks](../BASELINE.md#h3-full-transformer-residency).
+- [ ] Run one denoising step if sufficient memory is available.
 - [ ] Record the maximum memory use and the generation time for each test.
 - [ ] Check for changes in motion, image detail and audio synchronization near the end of each clip.
 

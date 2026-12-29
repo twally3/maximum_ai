@@ -15,6 +15,8 @@ pub struct Delta {
 }
 impl Delta {
     pub fn apply(&self, x: &Tensor, out: &Tensor) {
+        #[cfg(test)]
+        let _timer = gpu::profile::section("LoRA updates");
         let update = x.linear(&self.down, None).linear(&self.up, None);
         assert_eq!((update.n, update.d), (out.n, out.d));
         let len = out.n * out.d;
