@@ -113,11 +113,9 @@ pub struct Tensor {
     pub d: usize,
 }
 impl Tensor {
-    pub const MAX_ELEMENTS: usize = i32::MAX as usize;
-
     fn alloc(n: usize, d: usize, temporary: bool) -> Self {
         let len = n.checked_mul(d).unwrap();
-        assert!(len > 0 && len <= Self::MAX_ELEMENTS);
+        assert!(len > 0 && len <= crate::options::MAX_TENSOR_ELEMENTS);
         let b = if temporary {
             FREE.with_borrow_mut(|m| m.get_mut(&len).and_then(Vec::pop))
         } else {

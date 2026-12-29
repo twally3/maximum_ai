@@ -142,7 +142,7 @@ kernel void unpack_qkv(PARAM,IN(x,1),IN(qw,2),IN(kw,3),
     uint head=i/32;
     if(head>=p[0]) return;
     uint row=head/p[1], off=head*128, d=p[1]*128;
-    uint src=off+row*2*d, kv=off+p[2]*d;
+    uint src=p[3]+off+row*2*d, kv=off+p[2]*d;
     float2 qa[2],ka[2];
     // Match norm_rope reduction order. dot() changes BF16 rounding.
     float qs=0,ks=0;

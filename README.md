@@ -56,6 +56,8 @@ cargo run --release --locked -p qwen_image -- --model turbo --size 512x512 --see
 
 Each checkpoint takes about 30 GiB. Set a size explicitly for a quick first run. [Qwen Image](qwen_image/README.md) defaults to 2048 × 2048 without references.
 
+Add `--variations 4 --batch-size 2` to [generate four variations](qwen_image/README.md#variations-and-batch-size) in pairs. Leave the batch size at 1 to use less memory. All variations share prompt and reference encoding.
+
 ### Transcribe speech
 
 Use a 16 kHz mono WAV (PCM16 or float32). To transcribe the speech generated above, convert it first.

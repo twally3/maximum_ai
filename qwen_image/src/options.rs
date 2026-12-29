@@ -5,6 +5,11 @@ use native::{
 };
 use std::path::PathBuf;
 
+// The widest DiT activation is the fused gate and up projection. Prefix and
+// target are projected separately, with only the target scaled by batch size.
+pub(crate) const MAX_TENSOR_ELEMENTS: usize = i32::MAX as usize;
+pub(crate) const MAX_DIT_TOKENS: usize = MAX_TENSOR_ELEMENTS / (2 * 12_288);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Precision {
     #[default]
@@ -79,7 +84,12 @@ pub struct Request {
     pub images: Vec<PathBuf>,
     pub size: Option<(usize, usize)>,
     pub resolution: usize,
+    /// First seed. Variation i (zero-based) uses seed + i.
     pub seed: u32,
+    /// Number of distinct seeds to render with the same conditioning.
+    pub variations: usize,
+    /// Maximum variations denoised together. Defaults to one to limit memory use.
+    pub batch_size: usize,
     pub steps: usize,
     pub output: PathBuf,
     pub repeat: usize,
@@ -94,6 +104,8 @@ impl Default for Request {
             size: None,
             resolution: 1024,
             seed: 42,
+            variations: 1,
+            batch_size: 1,
             steps: 40,
             output: "outputs/qwen_image.png".into(),
             repeat: 1,
@@ -129,6 +141,22 @@ fn preset(r: &str) -> Option<(usize, usize)> {
 }
 
 impl Request {
+    /// Output for a zero-based variation. Multiple outputs use one-based suffixes.
+    /// Call after validation with an index in `0..self.variations`.
+    pub fn variation_output(&self, index: usize) -> PathBuf {
+        assert!(index < self.variations);
+        if self.variations == 1 {
+            return self.output.clone();
+        }
+        let mut name = self.output.file_stem().unwrap().to_owned();
+        name.push(format!("_{}", index + 1));
+        if let Some(extension) = self.output.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        self.output.with_file_name(name)
+    }
+
     pub fn from_json(line: &str) -> Result<Self> {
         let json = json::parse(line)?;
         let root = json.object()?;
@@ -147,9 +175,10 @@ impl Request {
                     "prompt" | "output" | "size" | "ratio" | "cache" | "attention",
                     Value::String(s),
                 ) => args.push((format!("--{key}"), s.clone())),
-                ("steps" | "resolution" | "seed", Value::Number(_)) => {
-                    args.push((format!("--{key}"), v.f64()?.to_string()))
-                }
+                (
+                    "steps" | "resolution" | "seed" | "variations" | "batch_size",
+                    Value::Number(_),
+                ) => args.push((format!("--{}", key.replace('_', "-")), v.f64()?.to_string())),
                 _ => return Err(invalid(format!("Unknown field or invalid value for {key}"))),
             }
         }
@@ -195,6 +224,8 @@ impl Request {
                     }
                 }
                 "--seed" => o.seed = v.parse().map_err(|_| bad_value())?,
+                "--variations" => o.variations = v.parse().map_err(|_| bad_value())?,
+                "--batch-size" => o.batch_size = v.parse().map_err(|_| bad_value())?,
                 "--output" => o.output = v.into(),
                 "--repeat" => o.repeat = v.parse().map_err(|_| bad_value())?,
                 _ => return Err(invalid(format!("Unknown option {key}"))),
@@ -203,6 +234,17 @@ impl Request {
 
         o.validate()?;
         Ok(o)
+    }
+
+    pub(crate) fn checked_batch_size(&self, tokens: usize) -> Result<usize> {
+        let batch = self.batch_size.min(self.variations);
+        let max = MAX_DIT_TOKENS / tokens;
+        if batch > max {
+            return Err(invalid(format!(
+                "Batch size {batch} exceeds the maximum of {max} for {tokens} tokens per image. Reduce --batch-size or image size."
+            )));
+        }
+        Ok(batch)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -221,6 +263,20 @@ impl Request {
         if self.images.len() > 10 {
             return Err("At most 10 reference images are supported".into());
         }
+        if self.variations == 0 {
+            return Err(invalid("Use a positive variation count"));
+        }
+        if self.batch_size == 0 {
+            return Err(invalid("Use a positive batch size"));
+        }
+        if self.variations - 1 > (u32::MAX - self.seed) as usize {
+            return Err(invalid(
+                "Variation seeds must fit in a 32-bit unsigned integer",
+            ));
+        }
+        if self.variations > 1 && self.output.file_stem().is_none() {
+            return Err(invalid("Provide an output filename for variations"));
+        }
         if self.repeat == 0 || self.steps == 0 || !(256..=2048).contains(&self.resolution) {
             return Err(invalid(
                 "Use positive steps and repeat count and a reference resolution between 256 and 2048",
@@ -238,6 +294,12 @@ impl Request {
             return Err("Use multiples of 32 within the 2K pixel budget".into());
         }
 
+        if let Some((w, h)) = self
+            .size
+            .or_else(|| self.images.is_empty().then_some((2048, 2048)))
+        {
+            self.checked_batch_size((w / 16) * (h / 16))?;
+        }
         Ok(())
     }
 }
@@ -287,8 +349,33 @@ mod tests {
         assert_eq!(fast.attention, Attention::Merge);
     }
     #[test]
+    fn variation_paths_and_batch_limits() {
+        let one = parse("").unwrap();
+        assert_eq!((one.variations, one.batch_size), (1, 1));
+        assert_eq!(one.variation_output(0), one.output);
+        let job = parse("--variations 3 --batch-size 2 --output out/a.b.png").unwrap();
+        assert_eq!(job.variation_output(0), PathBuf::from("out/a.b_1.png"));
+        assert_eq!(job.variation_output(2), PathBuf::from("out/a.b_3.png"));
+        assert_eq!(job.checked_batch_size(16384).unwrap(), 2);
+        let small = parse("--variations 2 --batch-size 9 --output result").unwrap();
+        assert_eq!(small.variation_output(1), PathBuf::from("result_2"));
+        assert_eq!(small.checked_batch_size(16384).unwrap(), 2);
+        assert!(parse("--seed 4294967294 --variations 2").is_ok());
+        assert!(parse("--variations 6 --batch-size 5").is_ok());
+        let edit = parse("--variations 6 --batch-size 6 --image in.png").unwrap();
+        assert_eq!(edit.checked_batch_size(4096).unwrap(), 6);
+        assert!(edit.checked_batch_size(16384).is_err());
+    }
+
+    #[test]
     fn reject_invalid_options() {
         for bad in [
+            "--variations 0",
+            "--batch-size 0",
+            "--seed 4294967295 --variations 2",
+            "--variations 6 --batch-size 6",
+            "--size 2048x2048 --variations 6 --batch-size 6",
+            "--variations 2 --output /",
             "--size 2048x2304",
             "--size 16384x16384",
             "--cache bad",
@@ -309,16 +396,18 @@ mod tests {
         let parse = Request::from_json;
         let a = parse(
             r#"{"prompt":"two","images":["a","b"],"seed":123,
-            "cache":"taylor","attention":"merge","size":"640x384","output":"out.png"}"#,
+            "variations":3,"batch_size":2,"cache":"taylor","attention":"merge","size":"640x384","output":"out.png"}"#,
         )
         .unwrap();
         assert_eq!(a.images.len(), 2);
         assert_eq!(a.seed, 123);
+        assert_eq!((a.variations, a.batch_size), (3, 2));
         assert_eq!(a.cache, Reuse::Taylor);
         assert_eq!(a.attention, Attention::Merge);
         let b = parse(r#"{"prompt":"新","output":"b.png"}"#).unwrap();
         assert!(b.images.is_empty());
         assert_eq!(b.seed, 42);
+        assert_eq!((b.variations, b.batch_size), (1, 1));
         assert_eq!(b.cache, Reuse::Off);
         assert_eq!(b.size, None);
         assert_eq!(b.attention, Attention::Full);
@@ -327,6 +416,9 @@ mod tests {
             r#"{"prompt":"test","output":"a\u0000b"}"#,
             r#"{"prompt":"test","output":"a","seed":4294967296}"#,
             r#"{"prompt":"test","output":"a","steps":0}"#,
+            r#"{"prompt":"test","output":"a","variations":0}"#,
+            r#"{"prompt":"test","output":"a","batch_size":0}"#,
+            r#"{"prompt":"test","output":"a","batch_size":1.5}"#,
             r#"{"prompt":"hi","output":"a","weights":"q8"}"#,
             r#"{"prompt":"hi","output":"a","sdpa":"metal"}"#,
             r#"{"prompt":"hi","output":"a","cache":2}"#,

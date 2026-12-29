@@ -1,5 +1,6 @@
 //! The tokenizer, weights, compiled graphs and device live for a session.
-//! A request owns all conditioning, prefix KV, noise and VAE intermediates.
+//! Variations share conditioning and prefix KV within a request. Each batch
+//! owns its noise and prediction history. VAE decoding is per image.
 use crate::{
     LoadOptions, Request, dit, encoder,
     gpu::{self, Tensor},
@@ -12,7 +13,7 @@ use crate::{
 use native::Result;
 use std::{
     io::{self, BufRead, Write},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// A loaded pipeline and its exclusive Metal queue.
@@ -54,7 +55,7 @@ impl Session {
             _device: device,
         })
     }
-    /// Release the text encoder before denoising a single image.
+    /// Release the text encoder before denoising the variations of one request.
     pub fn generate_once(mut self, job: &Request) -> Result<()> {
         self.run(job, false)
     }
@@ -85,6 +86,7 @@ impl Session {
             .unwrap_or_else(|| images.last().map_or((2048, 2048), |i| (i.w, i.h)));
         let target = (width / 16, height / 16);
         let tokens = target.0 * target.1;
+        let batch_size = o.checked_batch_size(tokens)?;
         let grids: Vec<_> = images.iter().map(Image::grid).collect();
         let schedule = self.scheduler.schedule(tokens, o.steps)?;
         let sigmas = &schedule.sigmas;
@@ -97,7 +99,7 @@ impl Session {
         let keep = persistent || o.repeat > 1;
         // Allow the system to page out the encoder when the target or
         // reference cache needs more space, without reloading its weights.
-        let pin_text = keep && tokens <= 4096 && images.len() <= 1;
+        let pin_text = keep && tokens * batch_size <= 4096 && images.len() <= 1;
         if !pin_text {
             self.text_residency = None;
         }
@@ -116,7 +118,7 @@ impl Session {
             }
             eprintln!("Prompt {:.2}s", now.elapsed().as_secs_f32());
             let refs: Vec<_> = images.iter().map(|i| self.vae.encode(i)).collect();
-            let mut cond = dit::Condition::prepare(
+            let cond = dit::Condition::prepare(
                 &self.denoiser,
                 &p,
                 &encoded,
@@ -134,42 +136,106 @@ impl Session {
             }
             self.dit_residency
                 .get_or_insert_with(|| self.denoiser.resident());
-            let mut x = Tensor::from(&sampling::noise(o.seed, tokens), 64);
-            // A prediction is only valid for this request, seed and repetition.
-            let mut history = sampling::History::new(&schedule, o.cache);
-            for (i, t) in sigmas.windows(2).enumerate() {
-                let step = Instant::now();
-                let (pred, label) = history.velocity(i, |sigma| {
-                    cond.predict(&self.denoiser, &x, sigma, o.attention)
+            let mut condition = Some(cond);
+            let mut io_time = Duration::ZERO;
+            for first in (0..o.variations).step_by(batch_size) {
+                let count = batch_size.min(o.variations - first);
+                let noise = Tensor::upload(count * tokens, 64, |rows| {
+                    for (i, image) in rows.chunks_exact_mut(tokens * 64).enumerate() {
+                        image
+                            .copy_from_slice(&sampling::noise(o.seed + (first + i) as u32, tokens));
+                    }
                 });
-                x = x.step(&pred, t[1] - t[0]);
-                gpu::wait();
-                eprintln!(
-                    "Step {}/{} {:.3}s{}",
-                    i + 1,
-                    sigmas.len() - 1,
-                    step.elapsed().as_secs_f32(),
-                    label
-                );
+                let x = self.denoise(o, condition.as_ref().unwrap(), &schedule, noise);
+                if first + count == o.variations {
+                    // The final decode can use the memory held by the prefix.
+                    condition.take();
+                    if !persistent && iteration == o.repeat {
+                        self.dit_residency = None;
+                        self.text_residency = None;
+                    }
+                }
+                let mut latents = x.read();
+                drop(x);
+                gpu::trim();
+                match self.decode_batch(o, first, (width, height), &mut latents) {
+                    Ok(elapsed) => io_time += elapsed,
+                    Err(error) => {
+                        drop(condition);
+                        gpu::trim();
+                        return Err(error);
+                    }
+                }
             }
-            if !persistent && iteration == o.repeat {
-                self.dit_residency = None;
-                self.text_residency = None;
-            }
-            drop(history);
-            drop(cond);
-            gpu::trim();
-            let rgba = self.vae.decode(&x, target.0);
-            drop(x);
-            gpu::wait();
-            eprintln!("Run {iteration} {:.3}s", now.elapsed().as_secs_f32());
-            let saved = Image::save(&o.output, &rgba, width, height);
-            drop(rgba);
-            gpu::trim();
-            saved?;
+            eprintln!(
+                "Run {iteration} {:.3}s",
+                (now.elapsed() - io_time).as_secs_f32()
+            );
         }
         Ok(())
     }
+
+    fn denoise(
+        &self,
+        o: &Request,
+        cond: &dit::Condition,
+        schedule: &sampling::Schedule,
+        mut x: Tensor,
+    ) -> Tensor {
+        // History stores one row range per seed and resets for every batch.
+        let mut history = sampling::History::new(schedule, o.cache);
+        for (i, t) in schedule.sigmas.windows(2).enumerate() {
+            let step = Instant::now();
+            let (pred, label) = history.velocity(i, |sigma| {
+                cond.predict(&self.denoiser, &x, sigma, o.attention)
+            });
+            x = x.step(&pred, t[1] - t[0]);
+            gpu::wait();
+            eprintln!(
+                "Step {}/{} {:.3}s{}",
+                i + 1,
+                schedule.sigmas.len() - 1,
+                step.elapsed().as_secs_f32(),
+                label
+            );
+        }
+        x
+    }
+
+    // Keep full-resolution VAE memory independent of batch size. Return the
+    // PNG writing time separately for the existing --repeat benchmark.
+    fn decode_batch(
+        &self,
+        o: &Request,
+        first: usize,
+        (width, height): (usize, usize),
+        latents: &mut [u16],
+    ) -> Result<Duration> {
+        let mut io_time = Duration::ZERO;
+        let tokens = (width / 16) * (height / 16);
+        for (i, image) in latents.chunks_exact_mut(tokens * 64).enumerate() {
+            let index = first + i;
+            let output = o.variation_output(index);
+            let rgba = self.vae.decode(image, width / 16);
+            gpu::wait();
+            let save_start = Instant::now();
+            Image::save(&output, &rgba, width, height)?;
+            drop(rgba);
+            gpu::trim();
+            if o.variations > 1 {
+                eprintln!(
+                    "Variation {}/{} seed {}: {}",
+                    index + 1,
+                    o.variations,
+                    o.seed + index as u32,
+                    output.display()
+                );
+            }
+            io_time += save_start.elapsed();
+        }
+        Ok(io_time)
+    }
+
     pub fn serve(mut self) -> Result<()> {
         eprintln!("Ready for JSON requests on stdin");
         self.serve_lines(io::stdin().lock(), io::stdout().lock())
@@ -249,6 +315,8 @@ mod tests {
                 json::Value::Array(vec![first.to_str().unwrap().into()]),
             ),
             ("seed", 123usize.into()),
+            ("variations", 3usize.into()),
+            ("batch_size", 2usize.into()),
             ("resolution", 256usize.into()),
             ("cache", "taylor".into()),
             ("output", edit.to_str().unwrap().into()),
@@ -267,13 +335,23 @@ mod tests {
                 dir.0.join("oversized.png").to_str().unwrap().into(),
             ),
         ]));
+        let bad_batch = r#"{"prompt":"test","output":"invalid.png","variations":6,"batch_size":6}"#;
         let lines = format!(
-            "{}\n\ninvalid\n{oversized}\n{change}\n{}\n",
+            "{}\n\ninvalid\n{oversized}\n{bad_batch}\n{change}\n{}\n",
             original(&first),
             original(&last)
         );
         let mut responses = Vec::new();
         session.serve_lines(lines.as_bytes(), &mut responses)?;
+        // The partial last batch should match a standalone edit with seed 125.
+        let replay = Request {
+            seed: 125,
+            variations: 1,
+            batch_size: 1,
+            output: dir.0.join("replay.png"),
+            ..Request::from_json(&change)?
+        };
+        session.generate(&replay)?;
         drop(session);
         assert_eq!(gpu::recycled_bytes(), 0);
         let results = std::str::from_utf8(&responses)?
@@ -285,11 +363,24 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
         assert_eq!(
             results,
-            [(1, true), (3, false), (4, false), (5, true), (6, true)]
+            [
+                (1, true),
+                (3, false),
+                (4, false),
+                (5, false),
+                (6, true),
+                (7, true)
+            ]
         );
         assert!(!dir.0.join("oversized.png").exists());
         let pixels = check_png(&first, (256, 256))?;
-        assert_ne!(pixels, check_png(&edit, (256, 256))?);
+        assert!(!edit.exists());
+        let edits = (1..=3)
+            .map(|i| check_png(&dir.0.join(format!("edit_{i}.png")), (256, 256)))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(edits.iter().all(|image| *image != pixels));
+        assert!(edits[0] != edits[1]);
+        assert!(edits[2] == check_png(&replay.output, (256, 256))?);
         assert_eq!(pixels, check_png(&last, (256, 256))?);
         Ok(())
     }

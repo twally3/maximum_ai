@@ -46,7 +46,10 @@ fn benchmark_dit_block() {
             y.gated(&project(&h, "img_mlp.out"), &m, 12288)
         };
         let packed_block = |merge: bool| {
-            let [q, k, v] = block.qkv(&x.adaptive(&m, 0), qw, kw, &cs, Some(&prefix));
+            let [q, k, v] =
+                block
+                    .project_qkv(&x.adaptive(&m, 0))
+                    .unpack_qkv(0, qw, kw, &cs, Some(&prefix));
             let a = if merge {
                 q.merged_attention(&k, &v, width)
             } else {

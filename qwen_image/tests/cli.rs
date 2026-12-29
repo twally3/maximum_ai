@@ -14,6 +14,8 @@ fn help_and_invalid_requests_do_not_need_a_device_or_checkpoint() {
     assert!(usage.status.success());
     assert!(String::from_utf8_lossy(&usage.stdout).contains("--local-files-only"));
     assert!(String::from_utf8_lossy(&usage.stdout).contains("--sdpa"));
+    assert!(String::from_utf8_lossy(&usage.stdout).contains("--variations"));
+    assert!(String::from_utf8_lossy(&usage.stdout).contains("--batch-size"));
     for (args, expected) in [
         (
             &["--prompt", "test", "--backend", "cpu"][..],
@@ -24,6 +26,23 @@ fn help_and_invalid_requests_do_not_need_a_device_or_checkpoint() {
             "Pass job options in JSON",
         ),
         (&["--prompt", "test", "--size", "32x33"], "multiples of 32"),
+        (
+            &["--prompt", "test", "--variations", "0"],
+            "positive variation",
+        ),
+        (&["--prompt", "test", "--batch-size", "0"], "positive batch"),
+        (
+            &["--variations", "--local-files-only"],
+            "Missing value for --variations",
+        ),
+        (
+            &["--image", "--batch-size", "2"],
+            "Missing value for --image",
+        ),
+        (
+            &["--prompt", "test", "--variations", "6", "--batch-size", "6"],
+            "exceeds the maximum",
+        ),
         (
             &["--prompt", "test", "--resolution", "255"],
             "reference resolution",

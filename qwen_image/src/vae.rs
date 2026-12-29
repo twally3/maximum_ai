@@ -114,12 +114,11 @@ impl Vae {
             }
         })
     }
-    pub fn decode(&self, latents: &Tensor, mut width: usize) -> Tensor {
-        let mut pixels = latents.read();
+    pub fn decode(&self, pixels: &mut [u16], mut width: usize) -> Tensor {
         for (i, x) in pixels.iter_mut().enumerate() {
             *x = bf(fp(*x) * self.std[i % 64] + self.mean[i % 64]);
         }
-        let x = self.conv(&Tensor::from(&pixels, 64), width, "post_quant_conv", 1);
+        let x = self.conv(&Tensor::from(pixels, 64), width, "post_quant_conv", 1);
         let x = self.conv(&x, width, "decoder.conv_in", 1);
         let mut x = self.middle(&x, width, "decoder");
         for i in 0..5 {
@@ -167,8 +166,7 @@ fn full_resolution() {
     let vae = Vae::open(crate::releases::cached("turbo")).unwrap();
     let w = 2752 / 16;
     let h = 1536 / 16;
-    let latent = Tensor::upload(w * h, 64, |s| s.fill(0));
-    let y = vae.decode(&latent, w);
+    let y = vae.decode(&mut vec![0; w * h * 64], w);
     assert_eq!((y.n, y.d), (2752 * 1536, 4));
     assert!(y.read().iter().all(|&x| fp(x).is_finite()));
 }

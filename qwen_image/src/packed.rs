@@ -50,16 +50,8 @@ impl Block {
             &self.down.storage,
         ]
     }
-    pub fn qkv(
-        &self,
-        x: &Tensor,
-        qw: &Tensor,
-        kw: &Tensor,
-        cs: &Tensor,
-        prefix: Option<&(Tensor, Tensor)>,
-    ) -> [Tensor; 3] {
+    pub fn project_qkv(&self, x: &Tensor) -> Tensor {
         x.packed_linear(&self.qkv.expand())
-            .unpack_qkv(qw, kw, cs, prefix)
     }
     pub fn output(&self, x: &Tensor) -> Tensor {
         x.packed_linear(&self.out.expand())
@@ -97,22 +89,48 @@ impl Tensor {
         gpu::map("packed_swiglu", &[self, &y], &[y.n * y.d, y.d], y.n * y.d);
         y
     }
-    fn unpack_qkv(
+    /// Projections and MLPs use [batch * tokens, channels]. Keep the target
+    /// sequences independent and bound attention scratch to a single image.
+    pub fn attend_images(
+        self,
+        qw: &Self,
+        kw: &Self,
+        cs: &Self,
+        prefix: &(Self, Self),
+        attend: impl Fn([Self; 3]) -> Self,
+    ) -> Self {
+        if self.n == cs.n {
+            let qkv = self.unpack_qkv(0, qw, kw, cs, Some(prefix));
+            drop(self);
+            return attend(qkv);
+        }
+        assert!(self.n.is_multiple_of(cs.n));
+        let out = Self::new(self.n, self.d / 3);
+        for start in (0..self.n).step_by(cs.n) {
+            let qkv = self.unpack_qkv(start, qw, kw, cs, Some(prefix));
+            attend(qkv).copy_to(0, &out, start, cs.n);
+        }
+        out
+    }
+
+    /// Read a single image from a batched projection. Positions and prefix
+    /// keys/values are shared, but target keys/values belong only to this image.
+    pub fn unpack_qkv(
         &self,
+        start: usize,
         qw: &Tensor,
         kw: &Tensor,
         cs: &Tensor,
         prefix: Option<&(Tensor, Tensor)>,
     ) -> [Tensor; 3] {
         assert!(self.d.is_multiple_of(3 * 128));
-        assert_eq!(
-            (qw.n * qw.d, kw.n * kw.d, cs.n, cs.d),
-            (128, 128, self.n, 256)
-        );
+        assert_eq!((qw.n * qw.d, kw.n * kw.d, cs.d), (128, 128, 256));
+        let rows = cs.n;
+        assert!(start + rows <= self.n);
         let d = self.d / 3;
         let offset = prefix.map_or(0, |(k, _)| k.n);
-        let q = Tensor::new(self.n, d);
-        let k = Tensor::new(self.n + offset, d);
+        let q = Tensor::new(rows, d);
+        let k = Tensor::new(rows + offset, d);
         let v = k.like();
         if let Some((pk, pv)) = prefix {
             assert_eq!(pk.n, pv.n);
@@ -123,8 +141,8 @@ impl Tensor {
         gpu::run(
             "unpack_qkv",
             &[self, qw, kw, cs, &q, &k, &v],
-            &[self.n * heads, heads, offset],
-            (self.n * heads).div_ceil(8),
+            &[rows * heads, heads, offset, start * self.d],
+            (rows * heads).div_ceil(8),
             1,
             256,
         );
@@ -143,6 +161,38 @@ mod tests {
                 *v = bf(((i * 13 + seed) % 97) as f32 / 64. - 0.75)
             }
         })
+    }
+
+    #[test]
+    #[ignore = "requires Metal"]
+    fn batched_attention_matches_independent_images() {
+        let _device = gpu::init().unwrap();
+        let (n, d) = (48, 256);
+        let a = values(n, 3 * d, 7);
+        let b = values(n, 3 * d, 33);
+        let both = Tensor::new(2 * n, 3 * d);
+        a.copy_to(0, &both, 0, n);
+        b.copy_to(0, &both, n, n);
+        let prefix = (values(5, d, 2), values(5, d, 89));
+        let cs = Tensor::phases(n, 128, |i, j| (i + j) as f32);
+        let qw = values(1, 128, 15);
+        let kw = values(1, 128, 49);
+        for mode in 0..3 {
+            let run = |x: &Tensor| {
+                x.clone()
+                    .attend_images(&qw, &kw, &cs, &prefix, |[q, k, v]| match mode {
+                        0 => q.dense(&k, &v, 128),
+                        1 => q.stream(&k, &v, None),
+                        _ => q.merged_attention(&k, &v, 8),
+                    })
+                    .read()
+            };
+            let expected = [run(&a), run(&b)].concat();
+            assert!(
+                run(&both) == expected,
+                "cross-image attention in mode {mode}"
+            );
+        }
     }
 
     // Exercise enough heads with varying exponents to catch changes to
@@ -165,7 +215,7 @@ mod tests {
         let w = random(1, 128);
         let cs = Tensor::phases(n, 128, |i, j| (i + j) as f32);
         let [q, k, v] = x.split3();
-        let [a, b, c] = x.unpack_qkv(&w, &w, &cs, None);
+        let [a, b, c] = x.unpack_qkv(0, &w, &w, &cs, None);
         for (actual, expected) in [
             (a, q.norm_rope(&w, &cs, true)),
             (b, k.norm_rope(&w, &cs, true)),
@@ -211,7 +261,7 @@ mod tests {
         };
         let prefix = (values(5, d, 2), values(5, d, 89));
         let qkv = x.packed_linear(&packed);
-        let [a, b, c] = qkv.unpack_qkv(&qw, &kw, &cs, Some(&prefix));
+        let [a, b, c] = qkv.unpack_qkv(0, &qw, &kw, &cs, Some(&prefix));
         compare(&a, &q.norm_rope(&qw, &cs, true));
         compare(&b, &joined(&prefix.0, &k.norm_rope(&kw, &cs, true)));
         compare(&c, &joined(&prefix.1, &v));

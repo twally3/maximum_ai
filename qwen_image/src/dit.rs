@@ -1,6 +1,7 @@
 use crate::{
     Attention, Precision, Sdpa,
     gpu::{self, Tensor, bf, fp},
+    options::MAX_DIT_TOKENS,
     packed::Block,
     tokenizer::Prompt,
     weights::Weights,
@@ -67,8 +68,8 @@ fn modulation(w: &Weights, t: f32) -> (Tensor, Tensor) {
 }
 
 enum Pass<'a> {
-    Prefix(&'a Tensor),
-    Target(Attention, usize),
+    Prefix(&'a Tensor, &'a mut Cache),
+    Target(Attention, usize, &'a Cache),
 }
 
 type Cache = Vec<(Tensor, Tensor)>;
@@ -96,14 +97,7 @@ impl Denoiser {
         gpu::Residency::new(self.weights.loaded().chain(projections))
     }
 
-    fn blocks(
-        &self,
-        mut x: Tensor,
-        m: &Tensor,
-        cs: &Tensor,
-        pass: Pass,
-        cache: &mut Cache,
-    ) -> Tensor {
+    fn blocks(&self, mut x: Tensor, m: &Tensor, cs: &Tensor, mut pass: Pass) -> Tensor {
         for (i, layer) in self.layers.iter().enumerate() {
             let name = format!("transformer_blocks.{i}");
             let w = &self.weights;
@@ -114,19 +108,12 @@ impl Denoiser {
                 block
             });
             let norm = |part| w.get(&format!("{name}.attn.norm_{part}.weight"));
-            let [q, k, v] = block.qkv(
-                &x.adaptive(m, 0),
-                norm("q"),
-                norm("k"),
-                cs,
-                if matches!(pass, Pass::Target(..)) {
-                    Some(&cache[i])
-                } else {
-                    None
-                },
-            );
+            let qkv = block.project_qkv(&x.adaptive(m, 0));
+            let (qw, kw) = (norm("q"), norm("k"));
             let a = match pass {
-                Pass::Prefix(ends) => {
+                Pass::Prefix(ends, ref mut cache) => {
+                    let [q, k, v] = qkv.unpack_qkv(0, qw, kw, cs, None);
+                    drop(qkv);
                     // Only K/V from the last prefix layer are consumed by the target.
                     if i + 1 == self.layers.len() {
                         cache.push((k, v));
@@ -141,11 +128,15 @@ impl Denoiser {
                     cache.push((k, v));
                     out
                 }
-                Pass::Target(Attention::Merge, width) => q.merged_attention(&k, &v, width),
-                Pass::Target(Attention::Full, _) => match self.sdpa {
-                    Sdpa::MpsGraph => q.dense(&k, &v, 128),
-                    Sdpa::Metal => q.stream(&k, &v, None),
-                },
+                Pass::Target(attention, width, cache) => {
+                    qkv.attend_images(qw, kw, cs, &cache[i], |[q, k, v]| {
+                        match (attention, self.sdpa) {
+                            (Attention::Merge, _) => q.merged_attention(&k, &v, width),
+                            (Attention::Full, Sdpa::MpsGraph) => q.dense(&k, &v, 128),
+                            (Attention::Full, Sdpa::Metal) => q.stream(&k, &v, None),
+                        }
+                    })
+                }
             };
             x = x.gated(&block.output(&a), m, 4096);
             x = x.gated(&block.mlp(&x.adaptive(m, 8192)), m, 12288);
@@ -163,9 +154,6 @@ pub struct Condition {
     width: usize,
 }
 
-// The widest prefix activation is the fused gate and up projection.
-const MAX_PREFIX_TOKENS: usize = Tensor::MAX_ELEMENTS / (2 * 12_288);
-
 pub fn prefix_tokens(prompt: &Prompt) -> native::Result<usize> {
     // Each image placeholder covers a 2x2 latent tile. The encoder drops
     // the system prompt, then the DiT replaces each placeholder with four rows.
@@ -175,9 +163,9 @@ pub fn prefix_tokens(prompt: &Prompt) -> native::Result<usize> {
         .map(|span| 3 * span.len())
         .sum::<usize>();
     let tokens = prompt.ids.len() - prompt.drop + extra;
-    if tokens > MAX_PREFIX_TOKENS {
+    if tokens > MAX_DIT_TOKENS {
         return Err(native::invalid(format!(
-            "Diffusion prefix needs {tokens} tokens (maximum {MAX_PREFIX_TOKENS}). Reduce reference resolution, use fewer images or shorten the prompt."
+            "Diffusion prefix needs {tokens} tokens (maximum {MAX_DIT_TOKENS}). Reduce reference resolution, use fewer images or shorten the prompt."
         )));
     }
     Ok(tokens)
@@ -220,8 +208,7 @@ impl Condition {
             prefix,
             &m,
             &layout.rope(),
-            Pass::Prefix(&Tensor::limits(&layout.ends)),
-            &mut cache,
+            Pass::Prefix(&Tensor::limits(&layout.ends), &mut cache),
         );
         let mut output = Layout {
             position: layout.position,
@@ -235,7 +222,7 @@ impl Condition {
         }
     }
     pub fn predict(
-        &mut self,
+        &self,
         model: &Denoiser,
         latents: &Tensor,
         t: f32,
@@ -247,8 +234,7 @@ impl Condition {
             w.linear(latents, "img_in"),
             &m,
             &self.rope,
-            Pass::Target(attention, self.width),
-            &mut self.cache,
+            Pass::Target(attention, self.width, &self.cache),
         );
         w.linear(&x.adaptive(&scale, 0), "proj_out")
     }
@@ -272,8 +258,8 @@ mod tests {
         p.spans.pop();
         p.ids.truncate(14 + 8 + 5 * 4096);
         assert_eq!(prefix_tokens(&p).unwrap(), 8 + 5 * 16384);
-        p.ids.resize(14 + MAX_PREFIX_TOKENS - 5 * 4096 * 3, 0);
-        assert_eq!(prefix_tokens(&p).unwrap(), MAX_PREFIX_TOKENS);
+        p.ids.resize(14 + MAX_DIT_TOKENS - 5 * 4096 * 3, 0);
+        assert_eq!(prefix_tokens(&p).unwrap(), MAX_DIT_TOKENS);
         p.ids.push(0);
         assert!(prefix_tokens(&p).is_err());
     }

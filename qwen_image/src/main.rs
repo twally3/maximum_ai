@@ -16,7 +16,9 @@ qwen_image [options] --session  (one JSON request per line on stdin)
   --steps N          Base denoising steps (40). Turbo uses its saved schedule
   --attention MODE   Target attention (full, merge). Merge is approximate
   --cache MODE       Reuse predictions within a job (off, light, balanced, taylor)
-  --seed N           CPU random seed (42)
+  --seed N           First CPU random seed (42)
+  --variations N     Render N consecutive seeds with shared conditioning (1)
+  --batch-size N     Denoise up to N variations together (1)
   --output FILE      Output RGBA PNG (outputs/qwen_image.png)
   --repeat N         Repeat for timing with resident weights (1)";
 
@@ -30,11 +32,12 @@ fn run() -> Result<()> {
         let session = qwen_image::Session::open(&load)?;
         if let Some(job) = job {
             session.generate_once(&job)?;
-            eprintln!(
-                "Wrote {} in {:.2}s total",
-                job.output.display(),
-                start.elapsed().as_secs_f32()
-            );
+            let total = start.elapsed().as_secs_f32();
+            if job.variations == 1 {
+                eprintln!("Wrote {} in {total:.2}s total", job.output.display());
+            } else {
+                eprintln!("Wrote {} variations in {total:.2}s total", job.variations);
+            }
         } else {
             session.serve()?;
         }
@@ -95,6 +98,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(LoadOptions, Option<
                         | "--attention"
                         | "--cache"
                         | "--seed"
+                        | "--variations"
+                        | "--batch-size"
                         | "--output"
                         | "--repeat"
                 )

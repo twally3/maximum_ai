@@ -1,6 +1,6 @@
 # Qwen Image 2.1 in Rust
 
-Run the official base and Turbo Diffusers checkpoints locally on Apple silicon. The CLI generates a single RGBA PNG from text and zero to ten ordered references. It sends your prompt directly to Qwen3-VL.
+Run the official base and Turbo Diffusers checkpoints locally on Apple silicon. Generate one or more RGBA PNGs from a prompt and up to ten ordered references. The CLI sends your prompt directly to Qwen3-VL.
 
 ## Build and run
 
@@ -52,6 +52,31 @@ target/release/qwen_image --model turbo \
 
 Use the same prompt conventions as the [official examples](https://github.com/QwenLM/Qwen-Image-2.1), including explicitly asking for transparency when desired. The model determines the alpha values.
 
+### Variations and batch size
+
+To generate four variations of the same prompt in batches of two, run
+
+```sh
+target/release/qwen_image --model turbo \
+  --prompt "A red ceramic teapot on a wooden table." \
+  --size 512x512 --seed 42 --variations 4 --batch-size 2 \
+  --output outputs/teapot.png
+```
+
+The first batch writes `teapot_1.png` and `teapot_2.png` with seeds 42 and 43. The second writes `teapot_3.png` and `teapot_4.png` with seeds 44 and 45. The original `teapot.png` stays untouched. Add `--image` to make variations of an edit. Both base and Turbo support these options.
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `--variations N` | 1 | Generate N images. A single output keeps the exact requested filename. Multiple outputs add a one-based suffix before the extension. |
+| `--batch-size N` | 1 | Denoise up to N variations together. A smaller last batch uses only the remaining seeds. |
+| `--seed N` | 42 | Use consecutive seeds starting at N. The final seed must fit in a `u32`. |
+
+Both counts must be positive. The model encodes the prompt and references and builds the diffusion prefix once per request, even with batch size 1. Each variation has independent noise and prediction history. Larger batches combine the diffusion projections and feed-forward layers. Attention stays separate per image, and the VAE decodes one image at a time.
+
+Start with batch size 1 for lower memory use. Larger batches use more memory and may improve throughput depending on the GPU and image size. The largest diffusion projection supports at most 87,381 target tokens per batch. Each 2048 × 2048 image uses 16,384 tokens, so the tensor limit permits five at once. Available memory can impose a lower limit.
+
+Changing the batch size can change pixels because the GPU may round matrix products differently. For reproducible individual images, use batch size 1 and rerun the desired seed with the same settings. To reproduce a batched run, keep the same batch size and variation count. `--repeat` is a benchmark option. It repeats the whole request with the same seeds and overwrites the same files.
+
 ### Persistent sessions
 
 Use `--session` to run different requests on one checkpoint. Select `--weights` and `--sdpa` when opening the session. Each JSON request can choose its own `cache` and `attention`. The process reads one JSON object per line on stdin and processes them in order. A later edit can use an earlier output. Close stdin to end the session.
@@ -64,11 +89,17 @@ target/release/qwen_image --model turbo --session <<'EOF'
 EOF
 ```
 
-Every request needs `prompt` and `output` strings. Optional fields are an ordered `images` array of paths, a `ratio` or `size` string, and numeric `seed`, `resolution` and `steps`. Job defaults apply independently on each line. The one-shot CLI defaults to `outputs/qwen_image.png`. Parent output folders are created as needed. Start a new session to switch between base and Turbo.
+Every request needs `prompt` and `output` strings. Optional fields are an ordered `images` array of paths, a `ratio` or `size` string, and numeric `seed`, `resolution`, `steps`, `variations` and `batch_size`. Job defaults apply independently on each line. The one-shot CLI defaults to `outputs/qwen_image.png`. Parent output folders are created as needed. Start a new session to switch between base and Turbo.
+
+For shared conditioning, send all variations on one line. This request runs a pair followed by a single image.
+
+```json
+{"prompt":"A mountain lake at sunrise","size":"512x512","seed":42,"variations":3,"batch_size":2,"output":"outputs/lake.png"}
+```
 
 Each nonblank line produces one flushed stdout response such as `{"line":1,"ok":true,"seconds":16.812}`. Line numbers start at 1. Timing includes image I/O. Diagnostics and progress go to stderr. Invalid JSON, invalid options, oversized prefixes and image I/O errors produce `"ok":false` and leave the session available for the next job. GPU errors can terminate the process.
 
-Session mode keeps the tokenizer, model weights and a bounded cache of compiled graphs. It rebuilds the prompt, reference data, prefix KV cache, noise and denoising state for each job. It uses more memory than a single invocation, which releases the text encoder before denoising.
+Session mode keeps the tokenizer, model weights and a bounded cache of compiled graphs. Each new request rebuilds the conditioning, even when the prompt matches the previous line. One response covers all variations in a request. If saving fails, earlier files remain on disk. Session mode uses more memory than a single invocation, which releases the text encoder before denoising.
 
 ### Rust API
 
@@ -83,12 +114,20 @@ fn main() -> Result<()> {
         sdpa: Sdpa::MpsGraph, // Use Sdpa::Metal for the custom kernel.
         ..Default::default()
     })?;
-    session.generate_once(&Request {
+    let request = Request {
         prompt: "A red ceramic teapot on a wooden table".into(),
         size: Some((512, 512)),
+        seed: 42,
+        variations: 4,
+        batch_size: 2,
         output: "outputs/teapot.png".into(),
         ..Default::default()
-    })
+    };
+    session.generate_once(&request)?;
+    for i in 0..request.variations {
+        println!("{}", request.variation_output(i).display());
+    }
+    Ok(())
 }
 ```
 
@@ -162,7 +201,7 @@ Available memory can impose a lower limit. The 32-layer prefix cache uses 512 Ki
 * `sampling.rs` implements the CPU MT19937 and Box-Muller noise order and Euler schedule. `vae.rs` implements the single-frame RGBA encoder and decoder.
 * `gpu.rs`, `kernels.metal` and `apple.m` provide BF16 tensor storage, graph caching, matrix multiplication, convolution, attention, normalization and image I/O.
 
-The Rust port comes from `qwen_image_2_1_rs` revision `3e2b36aedf0ccdb24559b6e2abe80a3b5c227424`. It uses the shared native safetensors, JSON, ICU, BF16 rounding and build support. The implementation targets the official model dimensions, one prompt at a time and the default guidance scale of 1. It does not implement prompt rewriting, batched inference, negative-prompt guidance or LoRA loading. ImageIO resampling, mixed-precision kernels and floating-point rounding can change pixels relative to Diffusers even for identical seeds.
+The Rust port comes from `qwen_image_2_1_rs` revision `3e2b36aedf0ccdb24559b6e2abe80a3b5c227424`. It uses the shared native safetensors, JSON, ICU, BF16 rounding and build support. The implementation targets the official model dimensions, one prompt per batch and the default guidance scale of 1. It does not implement prompt rewriting, negative-prompt guidance or LoRA loading. ImageIO resampling, mixed-precision kernels and floating-point rounding can change pixels relative to Diffusers even for identical seeds.
 
 ```sh
 cargo test --offline --locked -p qwen_image --all-targets
