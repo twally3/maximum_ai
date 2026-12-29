@@ -35,10 +35,47 @@ fn invalid_inputs_fail_before_resolving_shards() -> native::Result<()> {
     let cache = checkpoints::Cache::workspace(true)?;
     let files = cache.pinned_files(&H3, Path::new(H3.id))?;
     fs::create_dir_all(tmp.0.join("models/test/processor"))?;
+    let preview = |limit: &str, success: bool| -> native::Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_minimax_h3"))
+            .current_dir(&tmp.0)
+            .args([
+                "t2va",
+                "--dry-run",
+                "--model",
+                "models/test",
+                "--prompt",
+                "pan",
+                "--width",
+                "1344",
+                "--height",
+                "768",
+                "--frames",
+                "344",
+                "--max-tokens",
+                limit,
+                "--output",
+                "preview/test.mp4",
+            ])
+            .output()?;
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!tmp.0.join("preview").exists());
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    assert!(preview("131072", true)?.contains("tokenizer not cached"));
     fs::copy(
         files.file("processor/tokenizer.json")?,
         tmp.0.join("models/test/processor/tokenizer.json"),
     )?;
+    let report = preview("131072", true)?;
+    assert!(report.contains("345 frames") && report.contains("102816 video + 1150 audio"));
+    assert!(report.contains("Within token budget") && report.contains("manual"));
+    assert!(preview("65536", false)?.contains("Over budget by"));
+    assert!(!tmp.0.join("models/test/transformer").exists());
     check(
         &["t2va", "--prompt", &" pan".repeat(17000)],
         "16384 conditioning tokens",
@@ -52,6 +89,8 @@ fn invalid_inputs_fail_before_resolving_shards() -> native::Result<()> {
             "768",
             "--frames",
             "209",
+            "--max-tokens",
+            "65536",
             "--prompt",
             &" pan".repeat(2400),
         ],

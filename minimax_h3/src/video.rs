@@ -422,7 +422,7 @@ mod tests {
             frames: 22,
             grid: [2, 3],
             steps: 2,
-            max_tokens: dit::Target::DEFAULT_TOKENS,
+            max_tokens: dit::Target::MAX_TOKENS,
         };
         let dir = &crate::model::vae(&crate::model::cached(), "vae").unwrap();
         let frames: Vec<_> = (0..22)

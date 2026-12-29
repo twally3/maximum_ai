@@ -17,6 +17,14 @@ Use [checkpoints](../checkpoints/README.md) to resolve and verify a snapshot bef
 
 ## Runtime settings
 
+With the Metal feature, `runtime::metal_memory()` reads physical memory,
+the default device's recommended working set and unified memory flag,
+free plus file-backed memory, and the current macOS pressure level.
+`tensor::metal_name()` returns the device name. The recommended working
+set applies to Metal resources. A model's total process footprint can
+include other allocations. Keep per-model estimates and limits in the
+model crate.
+
 All model CLIs accept `--backend`. YuE2 and SheetSage2 also accept `--attention`. Both options default to `auto`.
 
 | Option | Behavior |

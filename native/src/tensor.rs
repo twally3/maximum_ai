@@ -78,10 +78,16 @@ pub fn metal_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| unsafe { maximum_metal_available() != 0 })
 }
-pub fn backend_name() -> String {
+pub fn metal_name() -> Option<String> {
     #[cfg(feature = "metal")]
     if metal_available() {
         let name = unsafe { CStr::from_ptr(maximum_metal_name()) }.to_string_lossy();
+        return Some(name.into_owned());
+    }
+    None
+}
+pub fn backend_name() -> String {
+    if let Some(name) = metal_name() {
         return format!("Metal MPS ({name}) + Accelerate");
     }
     "Accelerate CPU".into()

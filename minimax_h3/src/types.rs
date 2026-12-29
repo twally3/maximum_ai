@@ -13,7 +13,6 @@ pub struct Target {
     pub max_tokens: usize,
 }
 impl Target {
-    pub const DEFAULT_TOKENS: usize = 65_536;
     pub const MAX_TOKENS: usize = 131_072;
 
     pub fn temporal(&self) -> usize {
@@ -23,19 +22,39 @@ impl Target {
         (self.frames * 5 + 1) / 3
     }
 
+    pub fn video_tokens(&self) -> usize {
+        self.grid.iter().product::<usize>() * self.temporal()
+    }
+    pub fn output_tokens(&self) -> usize {
+        self.video_tokens() + self.samples() * 2
+    }
     pub fn check_budget(&self, references: usize, conditioning: usize) -> Result<(), String> {
+        self.check_limits(references, conditioning, self.max_tokens)
+    }
+
+    pub fn check_limits(
+        &self,
+        references: usize,
+        conditioning: usize,
+        limit: usize,
+    ) -> Result<(), String> {
         if conditioning > 16384 {
             return Err("Over 16384 conditioning tokens. Reduce prompt length, --ref-edge or reference count.".into());
         }
-        let target = self.samples() * 2 + self.grid.iter().product::<usize>() * self.temporal();
-        self.check_packed(target + references + conditioning)
+        Self::check_total(self.output_tokens() + references + conditioning, limit)
     }
 
     pub fn check_packed(&self, total: usize) -> Result<(), String> {
-        if total > self.max_tokens {
+        Self::check_total(total, self.max_tokens)
+    }
+
+    fn check_total(total: usize, limit: usize) -> Result<(), String> {
+        if limit == 0 {
+            return Err("Insufficient unified memory for the automatic H3 budget. The estimated minimum is 28 GiB plus the system reserve.".into());
+        }
+        if total > limit {
             return Err(format!(
-                "{total} packed tokens exceed the {}-token memory budget. Reduce dimensions, duration or reference size.",
-                self.max_tokens
+                "{total} packed tokens exceed the {limit}-token memory budget. Reduce dimensions, duration or reference size, or review --max-tokens with --dry-run."
             ));
         }
         Ok(())

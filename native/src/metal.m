@@ -2,6 +2,8 @@
 #import "metal.h"
 #include "shader.inc"
 #include <string.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -23,6 +25,32 @@ static void initialize(void) {
 }
 int maximum_metal_available(void) { initialize(); return queue != nil; }
 const char *maximum_metal_name(void) { initialize(); return device ? device.name.UTF8String : "CPU"; }
+
+// Snapshot only. The working set recommendation is for Metal resources,
+// whereas available memory is a system-wide estimate including file cache.
+struct maximum_memory {
+    uint64_t physical, recommended, available;
+    int32_t pressure;
+    bool unified;
+};
+bool maximum_metal_memory(struct maximum_memory *out) {
+    initialize();
+    if (!device) return false;
+    out->physical = NSProcessInfo.processInfo.physicalMemory;
+    out->recommended = device.recommendedMaxWorkingSetSize;
+    out->unified = device.hasUnifiedMemory;
+    size_t n = sizeof(out->pressure);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &out->pressure, &n, NULL, 0))
+        out->pressure = 0;
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    mach_port_t host = mach_host_self();
+    kern_return_t status = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (status == KERN_SUCCESS)
+        out->available = ((uint64_t)vm.free_count + vm.external_page_count - vm.speculative_count) * vm_page_size;
+    return true;
+}
 
 id<MTLCommandQueue> maximum_metal_queue(void) { initialize(); return queue; }
 NSLock *maximum_metal_lock(void) { initialize(); return lock; }

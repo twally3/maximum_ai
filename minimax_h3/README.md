@@ -223,6 +223,30 @@ System-wide swap reads and changes in pressure do not affect the count.
 These thresholds are experimental. Critical pressure can persist for
 the rest of the test and other apps can slow down.
 
+### Calibrate the automatic token budget
+
+Run the six [single-block calibration stages](../BASELINE.md#h3-token-budget-calibration)
+with cached Q8 weights, the 768p Turbo 4 adapter and app monitoring.
+
+```sh
+H3_MEMORY_PROBE=calibrate cargo test --release --locked --offline -p minimax_h3 --lib -- \
+  --exact dit::memory::staged --ignored --nocapture --test-threads=1
+```
+
+Each stage starts a fresh process at 1344×768, preloads all 50 blocks
+and runs block 0 once with best-fit buffer reuse. It checks the shape
+and finiteness of the hidden state. The stages skip the text encoder,
+output heads, decoding and export. Use `H3_MEMORY_PROBE=calibrate-prompt`
+for a separate 345-frame test with 4,096 synthetic conditioning tokens.
+Use `H3_MEMORY_PROBE=calibrate-max` to run the
+[131,072-token block](../BASELINE.md#h3-single-block-at-131072-tokens)
+with the cached Ref2VA transformer and its Turbo 4 adapter. It uses
+synthetic image latents and conditioning embeddings in the same layout
+as the maximum-size dry run. No media files are required.
+Each command uses the sustained swap limits and a five-minute overall
+watchdog. All modes log warning and critical pressure. These benchmarks
+do not run automatically when the CLI selects a budget.
+
 ### Benchmark the full-length video decoder
 
 ```sh
@@ -395,14 +419,55 @@ minutes for Turbo 8 and PDD. At 1344×768 the base run took over five hours.
 These are historical timings and exclude workspace verification. Very small
 canvases produced visible artifacts in some adapter runs.
 
+### Preview a request without generating media
+
+```sh
+cargo run --offline --locked -p minimax_h3 -- t2va --dry-run --adapter turbo-4 \
+  --width 1344 --height 768 --frames 345 --prompt "A heron takes flight at dawn."
+```
+
+The preview uses the same frame rounding, reference loading and prompt
+tokenization as generation. It reads hardware counters and local inputs.
+It never downloads files, loads model weights, runs inference or creates
+output directories. With the cached pinned tokenizer it reports the exact
+joint token count. Without it the preview gives a lower bound and marks the
+result incomplete. A known budget violation returns a nonzero exit status.
+Do not combine `--dry-run` and `--download-only`.
+
+`--max-tokens auto` is the default. It uses the
+[H3 memory estimate](../BASELINE.md#h3-token-budget-calibration) and leaves
+the greater of 4 GiB and one eighth of physical RAM for other workloads.
+If the 28 GiB minimum estimate cannot fit with that reserve, automatic
+selection declines the request. If physical memory cannot be detected,
+use a numeric override. Otherwise the budget is the smaller of the
+calculated hardware capacity and 131,072 tokens on every device.
+
+For example, a 48 GiB Mac has 42 GiB after the reserve. With residual
+caching disabled, subtract 26 GiB and divide the remaining 16 GiB by
+112 KiB per token. This gives 149,796 tokens before the implementation
+limit and 131,072 after it. A 1344×768, 345-frame request uses 103,966
+output tokens, leaving 27,106 for conditioning and references combined.
+The separate conditioning limit is still 16,384.
+
+The largest complete denoising step tested used 104,008 tokens. A single
+block ran at 108,062 tokens with text only and at 131,072 tokens with
+synthetic image references. Calibration warnings describe the limits of
+these tests. The measurements do not cap the budget.
+
+The estimate uses the Q8 transformer and Turbo 4 measurements. It does
+not predict the full pipeline peak or guarantee that a render will fit.
+Current memory pressure and free plus file-backed memory can trigger a
+warning without changing the limit. The Metal working set recommendation
+is shown separately because it covers GPU resources only.
+
 ### Runtime controls
 
 - `--backend auto` and `--backend metal` both require Metal. A build without
   the default `metal` feature can parse options and run offline policy tests.
 - The two axes and `--ref-edge` must be multiples of 32. The canvas limit is
   1344×768 by area. Requests accept 22–345 frames, 2–101 schedule points,
-  at most 16,384 conditioning tokens and, by default, 65,536 joint tokens.
-- `--max-tokens N` sets the joint budget for one request (1–131,072).
+  and at most 16,384 conditioning tokens.
+- `--max-tokens N` overrides the automatic joint budget for one request (1–131,072).
   It counts video, audio, the prompt and reference media together. At
   1344×768 and 345 frames, the output needs 103,966 tokens. With 42 prompt
   tokens and no references the minimum budget is 104,008. Larger budgets

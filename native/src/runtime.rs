@@ -2,6 +2,34 @@
 use crate::{Error, Result, invalid, tensor};
 use std::str::FromStr;
 
+/// Current default device and host memory counters in bytes. A zero
+/// recommendation, available count or pressure code means unavailable.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct MetalMemory {
+    pub physical: u64,
+    pub recommended: u64,
+    /// Free plus file-backed memory, counting speculative pages once.
+    pub available: u64,
+    /// macOS pressure level (1 normal, 2 warning, 4 critical).
+    pub pressure: i32,
+    pub unified: bool,
+}
+
+/// Read current counters on each call. Do not cache transient headroom.
+pub fn metal_memory() -> Option<MetalMemory> {
+    #[cfg(feature = "metal")]
+    {
+        unsafe extern "C" {
+            fn maximum_metal_memory(out: *mut MetalMemory) -> bool;
+        }
+        let mut info = MetalMemory::default();
+        unsafe { maximum_metal_memory(&mut info) }.then_some(info)
+    }
+    #[cfg(not(feature = "metal"))]
+    None
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backend {
     /// Use Metal when available and Accelerate otherwise.

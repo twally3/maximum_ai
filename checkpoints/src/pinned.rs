@@ -210,6 +210,17 @@ impl PinnedFiles<'_> {
         Ok(part)
     }
 
+    /// Verify an optional cached file without fetching it. Corrupt files
+    /// and invalid names remain errors even for an offline preview.
+    pub fn cached_file(&self, name: &str) -> Result<Option<PathBuf>> {
+        let (path, hash) = self.source(name)?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        digest(&path, Some(hash))?;
+        Ok(Some(path))
+    }
+
     pub fn file(&self, name: &str) -> Result<PathBuf> {
         let (path, hash) = self.source(name)?;
         if path.exists() {
@@ -468,11 +479,15 @@ mod tests {
         fs::write(root.join("a/extra.safetensors"), "abc")?;
         let files = cache.pinned_files(&PARTS, &root)?;
         assert!(!files.downloads_enabled());
+        assert_eq!(files.cached_file(RAW)?, Some(root.join(RAW)));
+        assert!(files.cached_file("b/model.safetensors")?.is_none());
+        assert!(files.cached_file("../config.json").is_err());
         assert_eq!(files.file(RAW)?, root.join(RAW));
         assert!(files.file("b/model.safetensors").is_err());
         assert!(files.file("a/extra.safetensors").is_err());
         assert!(files.file("../config.json").is_err());
         fs::write(root.join(RAW), "bad")?;
+        assert!(files.cached_file(RAW).is_err());
         assert!(files.file(RAW).is_err());
         std::os::unix::fs::symlink(root.join("a"), root.join("b"))?;
         assert!(files.file("b/model.safetensors").is_err());

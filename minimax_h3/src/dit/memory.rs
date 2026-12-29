@@ -24,6 +24,37 @@ const RESERVE: u64 = 4 * GIB;
 // Round the remaining workspace up to the next GiB.
 const FULL_WORKSPACE: u64 = 15 * GIB;
 const STAGES: [(usize, usize); 4] = [(124, 42), (209, 2344), (294, 42), (345, 42)];
+const CALIBRATION: [(usize, usize); 6] = [
+    (22, 42),
+    (56, 42),
+    STAGES[0],
+    STAGES[1],
+    STAGES[2],
+    STAGES[3],
+];
+// Same Ref2VA layout as the 131072-token dry run. Each reference has
+// one latent frame and a matching span in the visual conditioning.
+const IMAGE_GRID: [usize; 2] = [32, 43];
+const IMAGE_TOKENS: usize = IMAGE_GRID[0] * IMAGE_GRID[1];
+const IMAGE_COUNT: usize = 9;
+const MAX_CONDITIONING_FIXTURE: usize = 14_722;
+
+fn synthetic_references(tags: &mut [usize]) -> Vec<super::Condition> {
+    let mut noise = crate::math::Noise(0);
+    (0..IMAGE_COUNT)
+        .map(|i| {
+            // Five label tokens followed by the vision span and its delimiters.
+            let start = i * (IMAGE_TOKENS + 7) + 5;
+            tags[start..start + IMAGE_TOKENS + 2].fill(0);
+            super::Condition {
+                kind: crate::Kind::Image,
+                grid: IMAGE_GRID,
+                video: (0..IMAGE_TOKENS * 96).map(|_| noise.normal()).collect(),
+                audio: Vec::new(),
+            }
+        })
+        .collect()
+}
 
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
@@ -618,7 +649,39 @@ fn layout(frames: usize, prompt: usize) -> Layout {
 }
 
 #[test]
+fn calibration_packs_the_full_budget_into_one_guarded_block() {
+    assert!(matches!(
+        configuration("calibrate-max"),
+        (Policy::Sustained, Some(Trial::Live(1)))
+    ));
+    let target = full_resolution(345);
+    let mut tags = vec![1; MAX_CONDITIONING_FIXTURE];
+    let conditions = synthetic_references(&mut tags);
+    let layout = Layout::new(&target, &tags, &conditions);
+    let references = layout.audio - tags.len();
+    assert_eq!(references, 12_384);
+    assert_eq!(layout.video - layout.audio, 1_150);
+    assert_eq!(layout.rows.len() - layout.video, 102_816);
+    assert_eq!(layout.rows.len(), 131_072);
+    target.check_budget(references, tags.len()).unwrap();
+    assert!(target.check_budget(references, tags.len() + 1).is_err());
+}
+
+#[test]
 fn stage_sizes() {
+    assert!(matches!(
+        configuration("calibrate-prompt"),
+        (Policy::Sustained, Some(Trial::Live(1)))
+    ));
+    assert_eq!(layout(345, 4096).rows.len(), 108062);
+    assert!(matches!(
+        configuration("calibrate"),
+        (Policy::Sustained, Some(Trial::Live(1)))
+    ));
+    assert_eq!(
+        CALIBRATION.map(|(f, p)| layout(f, p).rows.len()),
+        [7172, 17364, 37752, 65536, 88718, 104008]
+    );
     assert_eq!(
         STAGES.map(|(f, p)| layout(f, p).rows.len()),
         [37752, 65536, 88718, 104008]
@@ -643,11 +706,14 @@ fn staged() -> native::Result<()> {
             | "apps-pass"
             | "log-pressure-pass"
             | "sustained-pass"
+            | "calibrate"
+            | "calibrate-prompt"
+            | "calibrate-max"
             | "vae"
             | "pass"
     ) {
         eprintln!(
-            "Set H3_MEMORY_PROBE to 1, profile, allocator, compare, resident, live, experimental, apps, five, apps-pass, log-pressure-pass, sustained-pass, vae or pass."
+            "Set H3_MEMORY_PROBE to 1, profile, allocator, compare, resident, live, experimental, apps, five, apps-pass, log-pressure-pass, sustained-pass, calibrate, calibrate-prompt, calibrate-max, vae or pass."
         );
         return Ok(());
     }
@@ -658,6 +724,12 @@ fn staged() -> native::Result<()> {
     let start = Instant::now();
     let initial = Stats::read();
     let compare = mode == "compare";
+    let sizes: &[_] = match mode.as_str() {
+        "calibrate" => &CALIBRATION,
+        "calibrate-prompt" => &[(345, 4096)],
+        "calibrate-max" => &[(345, MAX_CONDITIONING_FIXTURE)],
+        _ => &STAGES,
+    };
     let (policy, trial) = configuration(&mode);
     let vae_only = trial == Some(Trial::Vae);
     let live = policy != Policy::Standard;
@@ -665,11 +737,15 @@ fn staged() -> native::Result<()> {
     let mut guard = Guard { policy, initial };
     let Ok(index) = std::env::var("H3_PROBE_STAGE") else {
         let exe = std::env::current_exe()?;
-        let first = if mode != "1" { STAGES.len() - 1 } else { 0 };
+        let first = if matches!(mode.as_str(), "1" | "calibrate") {
+            0
+        } else {
+            sizes.len() - 1
+        };
         // The parent owns the reference so a watchdog exit in either child
         // still cleans it up. Only one block's output is stored on disk.
         let scratch = compare.then(crate::test_dir::TestDir::new);
-        let stages = (first..STAGES.len()).chain(compare.then_some(first));
+        let stages = (first..sizes.len()).chain(compare.then_some(first));
         for (run, i) in stages.enumerate() {
             let stats = guard.sample(4 * GIB);
             let mut command = std::process::Command::new(&exe);
@@ -725,7 +801,7 @@ fn staged() -> native::Result<()> {
         eprintln!("Total elapsed {:.2}s", start.elapsed().as_secs_f64());
         return Ok(());
     };
-    let (frames, prompt) = STAGES[index.parse::<usize>()?];
+    let (frames, prompt) = sizes[index.parse::<usize>()?];
     let swap = std::env::var("H3_PROBE_SWAP")?
         .parse::<u64>()?
         .min(initial.swap);
@@ -853,6 +929,9 @@ fn staged() -> native::Result<()> {
         let resident = trial.map(|trial| Resident {
             guard,
             trial,
+            reference: mode == "calibrate-max",
+            frames,
+            prompt,
             pass_running,
             completed: Cell::new(0),
             start,
@@ -876,6 +955,9 @@ enum Trial {
 
 fn configuration(mode: &str) -> (Policy, Option<Trial>) {
     match mode {
+        "calibrate" | "calibrate-prompt" | "calibrate-max" => {
+            (Policy::Sustained, Some(Trial::Live(1)))
+        }
         "vae" => (Policy::Sustained, Some(Trial::Vae)),
         "sustained-pass" => (Policy::Sustained, Some(Trial::Pass)),
         "log-pressure-pass" => (Policy::LogPressure, Some(Trial::Pass)),
@@ -916,6 +998,9 @@ fn consecutive_blocks_keep_app_safeguards_and_stop_before_the_pass() {
 }
 
 pub(crate) struct Resident {
+    reference: bool,
+    frames: usize,
+    prompt: usize,
     guard: Guard,
     trial: Trial,
     pass_running: Arc<AtomicBool>,
@@ -924,15 +1009,33 @@ pub(crate) struct Resident {
 }
 
 impl Resident {
+    fn rows(&self) -> usize {
+        if self.reference {
+            Target::MAX_TOKENS
+        } else {
+            full_resolution(self.frames).output_tokens() + self.prompt
+        }
+    }
+
     fn run(&self, w: &Weights, sampling: Sampling) -> native::Result<()> {
-        let args = "t2va --local-files-only --adapter turbo-4 --width 1344 --height 768 --frames 345 --max-tokens 131072 --prompt pan"
-            .split_whitespace().map(String::from).collect::<Vec<_>>();
-        let request = crate::Request::parse(&args)?;
-        let target = &request.target;
-        let tags = [1; 42];
-        target.check_budget(0, tags.len())?;
-        assert_eq!(Layout::new(target, &tags, &[]).rows.len(), 104008);
-        eprintln!("1344x768, 345 frames, Turbo 4, 42 synthetic prompt tokens, no references");
+        let target = &full_resolution(self.frames);
+        let mut tags = vec![1; self.prompt];
+        let conditions = if self.reference {
+            synthetic_references(&mut tags)
+        } else {
+            Vec::new()
+        };
+        let references = conditions.len() * IMAGE_TOKENS;
+        target.check_budget(references, tags.len())?;
+        assert_eq!(
+            Layout::new(target, &tags, &conditions).rows.len(),
+            self.rows()
+        );
+        eprintln!(
+            "1344x768, {} frames, Turbo 4, {} synthetic conditioning tokens, {references} reference tokens",
+            self.frames,
+            tags.len()
+        );
         self.guard.sample(4 * GIB).report("before setup");
         let text = Tensor::upload(tags.len(), 5120, |data| {
             for (i, value) in data.iter_mut().enumerate() {
@@ -943,9 +1046,9 @@ impl Resident {
             w,
             text,
             &tags,
-            &[],
+            &conditions,
             target,
-            &mut crate::math::Noise(request.seed),
+            &mut crate::math::Noise(42),
             sampling,
             Some(self),
         )?;
@@ -983,7 +1086,7 @@ impl Resident {
 
     pub(super) fn before_block(&self, x: &Tensor) -> Result<(), String> {
         gpu::wait();
-        assert_eq!((x.n, x.d), (104008, 5376));
+        assert_eq!((x.n, x.d), (self.rows(), 5376));
         let stats = self.guard.sample(0);
         stats.report("all 50 blocks and projected input");
         eprintln!(
@@ -1042,7 +1145,7 @@ impl Resident {
     }
 
     pub(super) fn check_output(&self, i: usize, output: &mut Tensor) {
-        assert_eq!((output.n, output.d), (104008, 5376));
+        assert_eq!((output.n, output.d), (self.rows(), 5376));
         assert!(
             output
                 .rows_mut(0, output.n)
@@ -1132,12 +1235,14 @@ fn probe(
     let _pool = Pool::new();
     let _device = gpu::try_init()?;
     let cache = checkpoints::Cache::workspace(true)?;
-    let spec = Preset::Turbo4.select(false, 1344 * 768);
+    let reference = resident.is_some_and(|r| r.reference);
+    let spec = Preset::Turbo4.select(reference, 1344 * 768);
     eprintln!(
-        "Verifying cached base transformer and {} offline",
+        "Verifying cached {} transformer and {} offline",
+        if reference { "Ref2VA" } else { "base" },
         spec.file
     );
-    let shards = model::transformer(&model::cached(), false)?;
+    let shards = model::transformer(&model::cached(), reference)?;
     let mut w = Weights::open(&shards);
     let adapter = model::adapter(&cache, None, spec)?;
     let sampling = Sampling::load(&mut w, Some((spec, &adapter)), 0.)?;

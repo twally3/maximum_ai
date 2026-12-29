@@ -4,6 +4,8 @@ use native::{
     runtime::{Backend, ComputeConfig},
 };
 use std::path::{Path, PathBuf};
+#[cfg(any(h3_metal, test))]
+mod budget;
 pub mod releases;
 #[cfg(all(test, h3_metal))]
 #[path = "../../native/src/test_dir.rs"]
@@ -96,6 +98,8 @@ pub struct Request {
     backend: Backend,
     local_files_only: bool,
     download_only: bool,
+    dry_run: bool,
+    auto_budget: bool,
     output: PathBuf,
     prompt: String,
     refs: Vec<(Kind, PathBuf)>,
@@ -121,12 +125,13 @@ impl Request {
         let mut backend = Backend::Auto;
         let mut local_files_only = false;
         let mut download_only = false;
+        let mut dry_run = false;
         let mut output = PathBuf::from("outputs/minimax_h3.mp4");
         let mut prompt = String::new();
         let mut refs = vec![];
         let mut cache_threshold = 0.;
         let mut preset = None;
-        let mut max_tokens = Target::DEFAULT_TOKENS;
+        let mut max_tokens = None;
         let (mut width, mut height, mut frames, mut steps, mut edge, mut seed) =
             (512, 288, 120, None, 512, 42);
         let mut args = args[1..].iter();
@@ -138,6 +143,10 @@ impl Request {
                 }
                 "--download-only" => {
                     download_only = true;
+                    continue;
+                }
+                "--dry-run" => {
+                    dry_run = true;
                     continue;
                 }
                 _ => {}
@@ -169,14 +178,16 @@ impl Request {
                 "--width" => width = number()?,
                 "--height" => height = number()?,
                 "--frames" => frames = number()?,
+                "--max-tokens" if val == "auto" => max_tokens = None,
                 "--max-tokens" => {
-                    max_tokens = number()?;
-                    if !(1..=Target::MAX_TOKENS).contains(&max_tokens) {
+                    let value = number()?;
+                    if !(1..=Target::MAX_TOKENS).contains(&value) {
                         return Err(format!(
-                            "Use --max-tokens between 1 and {}",
+                            "Use --max-tokens auto or a number between 1 and {}",
                             Target::MAX_TOKENS
                         ));
                     }
+                    max_tokens = Some(value);
                 }
                 "--steps" => steps = Some(number()?),
                 "--adapter" | "--turbo" => {
@@ -200,6 +211,9 @@ impl Request {
                 "--audio" if reference => refs.push((Kind::Audio, val.into())),
                 _ => return Err(format!("Unknown option {key} for {mode}")),
             }
+        }
+        if dry_run && download_only {
+            return Err("Cannot combine --dry-run and --download-only".into());
         }
         if !download_only && prompt.trim().is_empty() {
             return Err("Provide --prompt TEXT".into());
@@ -248,26 +262,16 @@ impl Request {
             grid: [height / 32, width / 32],
             frames,
             steps,
-            max_tokens,
+            // Parsing is hardware-independent. Resolve auto before checkpoint setup.
+            max_tokens: max_tokens.unwrap_or(Target::MAX_TOKENS),
         };
-        if !download_only {
-            // First/last frames match the canvas. Other stills have at least
-            // edge² pixels. Each needs both VAE and vision tokens.
-            let stills = refs
-                .iter()
-                .map(|(kind, _)| match kind {
-                    Kind::First | Kind::Last => width * height / 1024,
-                    Kind::Image => (edge / 32).pow(2),
-                    _ => 0,
-                })
-                .sum::<usize>();
-            target.check_budget(stills, stills + 1)?;
-        }
-        Ok(Request {
+        let request = Request {
             root,
             backend,
             local_files_only,
             download_only,
+            dry_run,
+            auto_budget: max_tokens.is_none(),
             output,
             prompt,
             refs,
@@ -277,7 +281,31 @@ impl Request {
             reference,
             cache_threshold,
             adapter: preset.map(|p| p.select(reference, width * height)),
-        })
+        };
+        if !download_only {
+            request.check_minimum()?;
+        }
+        Ok(request)
+    }
+
+    fn check_minimum(&self) -> Result<(), String> {
+        // Count stills once for the VAE and again for the visual tower.
+        let stills = self
+            .refs
+            .iter()
+            .map(|(kind, _)| match kind {
+                Kind::First | Kind::Last => self.target.grid.iter().product::<usize>(),
+                Kind::Image => (self.edge / 32).pow(2),
+                _ => 0,
+            })
+            .sum::<usize>();
+        if self.dry_run {
+            // Allow an over-budget preview, but still enforce absolute limits.
+            self.target
+                .check_limits(stills, stills + 1, Target::MAX_TOKENS)
+        } else {
+            self.target.check_budget(stills, stills + 1)
+        }
     }
 
     pub fn run(self) -> NativeResult<()> {
@@ -314,7 +342,7 @@ mod tests {
     }
     #[test]
     fn generation_budget_uses_rounded_duration_and_conditioning() {
-        let large = "--width 1344 --height 768";
+        let large = "--width 1344 --height 768 --max-tokens 65536";
         for frames in [210, 345] {
             let error = parse_args(&format!("t2va --prompt pan {large} --frames {frames}"))
                 .err()
@@ -340,8 +368,15 @@ mod tests {
     #[test]
     fn token_override_is_per_request() {
         let args = "t2va --width 1344 --height 768 --frames 345 --adapter turbo-4 --prompt pan";
-        assert!(parse_args(args).is_err());
+        assert!(parse_args(args).unwrap().auto_budget);
+        assert!(
+            parse_args(&format!("{args} --max-tokens auto --dry-run"))
+                .unwrap()
+                .auto_budget
+        );
+        assert!(parse_args("t2va --dry-run --download-only").is_err());
         let request = parse_args(&format!("{args} --max-tokens 131072")).unwrap();
+        assert!(!request.auto_budget);
         assert_eq!(request.target.max_tokens, 131072);
         assert!(request.target.check_budget(0, 42).is_ok());
         assert!(request.target.check_budget(0, 16385).is_err());
@@ -354,7 +389,7 @@ mod tests {
         }
         assert!(parse_args("t2va --prompt pan --max-tokens 100").is_err());
         assert!(parse_args("t2va --prompt pan --max-tokens 131072 --frames 346").is_err());
-        assert!(parse_args(args).is_err());
+        assert!(parse_args(args).unwrap().auto_budget);
     }
 
     #[test]

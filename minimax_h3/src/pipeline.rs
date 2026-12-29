@@ -23,17 +23,29 @@ impl Drop for Pool {
     }
 }
 
-pub fn run(r: Request) -> Result<()> {
+pub fn run(mut r: Request) -> Result<()> {
     let _pool = Pool::new();
+    let plan = if r.download_only {
+        None
+    } else {
+        let plan = crate::budget::Plan::detect(&r)?;
+        if r.auto_budget {
+            r.target.max_tokens = plan.budget.automatic();
+        }
+        Some(plan)
+    };
     let target = &r.target;
     let mut refs = Vec::new();
     let mut reference_tokens = 0;
     if !r.download_only {
-        if r.output.exists() {
+        if !r.dry_run && r.output.exists() {
             return Err(invalid(format!(
                 "Output already exists: {}",
                 r.output.display()
             )));
+        }
+        if !r.dry_run {
+            r.check_minimum()?;
         }
         for (_, file) in &r.refs {
             if !file.is_file() {
@@ -43,26 +55,52 @@ pub fn run(r: Request) -> Result<()> {
         for (kind, file) in &r.refs {
             let item = media::load(file, *kind, target, r.edge)?;
             reference_tokens += item.packed_tokens();
-            target.check_budget(reference_tokens, 1)?;
+            let limit = if r.dry_run {
+                crate::Target::MAX_TOKENS
+            } else {
+                target.max_tokens
+            };
+            target.check_limits(reference_tokens, 1, limit)?;
             refs.push(item);
+        }
+    }
+    let _guard = if r.dry_run {
+        None
+    } else {
+        Some(gpu::try_init()?)
+    };
+    let setup = Instant::now();
+    // Only the tokenizer is needed to check the exact conditioning length.
+    let cache = checkpoints::Cache::workspace(r.local_files_only || r.dry_run)?;
+    let files = cache.pinned_files(&crate::releases::H3, &r.root)?;
+    let tokenizer_file = "processor/tokenizer.json";
+    let inputs = if let Some(plan) = plan {
+        let tokenizer_path = if r.dry_run {
+            let Some(path) = files.cached_file(tokenizer_file)? else {
+                plan.report(&r, reference_tokens, None);
+                target.check_budget(reference_tokens, 1)?;
+                println!("Incomplete dry run. Cache the pinned tokenizer for an exact check.");
+                return Ok(());
+            };
+            path
+        } else {
+            files.file(tokenizer_file)?
+        };
+        let tok = tokenizer::Tokenizer::load(&tokenizer_path)?;
+        let inputs = tokenizer::presentation(&tok, &r.prompt, &refs);
+        plan.report(&r, reference_tokens, Some(inputs.1.len()));
+        target.check_budget(reference_tokens, inputs.1.len())?;
+        if r.dry_run {
+            println!("Within token budget. No inference or export.");
+            return Ok(());
         }
         if let Some(parent) = r.output.parent() {
             std::fs::create_dir_all(parent)?;
         }
-    }
-    let _guard = gpu::try_init()?;
-    let setup = Instant::now();
-    // Only the tokenizer is needed to check the exact conditioning length.
-    let cache = checkpoints::Cache::workspace(r.local_files_only)?;
-    let files = cache.pinned_files(&crate::releases::H3, &r.root)?;
-    let tokenizer_path = files.file("processor/tokenizer.json")?;
-    let inputs = if r.download_only {
-        None
-    } else {
-        let tok = tokenizer::Tokenizer::load(&tokenizer_path)?;
-        let inputs = tokenizer::presentation(&tok, &r.prompt, &refs);
-        target.check_budget(reference_tokens, inputs.1.len())?;
         Some(inputs)
+    } else {
+        files.file(tokenizer_file)?;
+        None
     };
     let model = model::resolve(&r, &cache, &files)?;
     drop(files);

@@ -1181,3 +1181,103 @@ Two seconds after exit, free plus file-backed memory was 40.77 GiB.
 This run tested the decoder independently of denoising, audio and export.
 The synthetic input does not establish visual quality or peak memory
 for a complete generation.
+
+### H3 token budget calibration
+
+The [single-block probes](minimax_h3/README.md#calibrate-the-automatic-token-budget)
+used the 48 GiB M3 Max, 1344×768, the cached Q8 transformer and 768p
+Turbo 4 v1.2 adapter, best-fit reuse and synthetic text without references.
+Each fresh process preloaded all 50 blocks, projected the input, ran only
+block 0 and verified the shape and finiteness of the result.
+
+| Frames | Conditioning tokens | Joint tokens | Block 0 (s) | Process peak (GiB) | Lowest free plus file-backed (GiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 22 | 42 | 7,172 | 0.756 | 26.102 | 13.98 |
+| 56 | 42 | 17,364 | 2.012 | 27.245 | 12.91 |
+| 124 | 42 | 37,752 | 6.165 | 28.600 | 11.32 |
+| 209 | 2,344 | 65,536 | 15.216 | 31.154 | 8.97 |
+| 294 | 42 | 88,718 | 27.257 | 33.375 | 6.92 |
+| 345 | 42 | 104,008 | 37.239 | 34.924 | 6.29 |
+| 345 | 4,096 | 108,062 | 41.009 | 35.433 | 5.87 |
+
+The first six stages took 238.11 s in total. The longer prompt ran in a
+separate 66.72 s test. No H3 swap-ins or system swap-outs were observed.
+Free disk stayed at or above 91.96 GiB. Only the 345-frame runs reached
+warning pressure. Both returned to normal after exit. The parent sampled
+other apps during every stage. Near the end of the longest prompt test,
+the summed resident memory of 76 matching processes fell from 3,353.4 to
+3,271.5 MiB. Shared pages can count more than once.
+
+The [budget policy](minimax_h3/src/budget.rs) estimates the transformer
+peak as the greater of 28 GiB and 26 GiB plus 112 KiB per joint token.
+The first and sixth data points imply about 96 KiB per token for block 0.
+The [complete step](#h3-completed-pass-with-sustained-swap-monitoring)
+peaked 1.72 GiB higher at 104,008 tokens. The larger slope and rounded
+base cover both measurements. The 28 GiB floor accounts for the earlier
+27.51 GiB small render. If the schedule permits residual reuse and the
+user enables it, the estimate adds two BF16 rows of width 5,376 per
+token to the linear term. These are planning estimates. Only the first
+block was tested at 108,062 tokens. Other adapters, reference workloads,
+repeated passes and other hardware need separate validation.
+
+### H3 automatic budget dry run
+
+On the 48 GiB M3 Max, the offline dry run reported 42 GiB after the
+reserve, an estimated capacity of 149,796 tokens and an automatic budget
+of 131,072. At 1344×768 and 345 frames, a 4,097-token prompt brought the
+total to 108,063. Automatic selection allowed this with a calibration
+warning. A manual limit of 108,062 rejected the same input.
+
+For the boundary check, the dry run used nine copies of the local
+1152×864 contact sheet with a reference edge of 1024. The output used
+103,966 tokens, the references used 12,384 and conditioning used 14,722.
+The request passed at 131,072 and failed with one more prompt token.
+The dry run estimated a 40 GiB transformer peak at the boundary. These
+checks did not run inference.
+
+### H3 single block at 131072 tokens
+
+The [calibrate-max probe](minimax_h3/README.md#calibrate-the-automatic-token-budget)
+ran on the 48 GiB M3 Max. The test preloaded all 50 Q8 Ref2VA blocks
+and used the cached LightX2V Ref2V Turbo 4 v0.1 adapter with best-fit
+buffer reuse. The earlier text-only calibration used different weights.
+The request represented 1344×768 at 345 frames. Synthetic conditioning
+embeddings and nine synthetic image latents with 32×43 patches each
+reproduced the token counts of the dry run.
+
+| Input | Packed rows |
+| --- | ---: |
+| Video output | 102,816 |
+| Audio output | 1,150 |
+| Image references | 12,384 |
+| Text and vision conditioning | 14,722 |
+| Total | 131,072 |
+
+The probe checked the packed sequence length, projected input and output
+shape. All 704,643,072 BF16 values in the 131,072×5,376 output were finite.
+Block 0 took 59.135 s including the Metal wait. The total was 88.47 s
+including setup, validation, cleanup and observation after exit. No other
+main block, output head, media encoder, decoder or export ran.
+
+| Measurement | Result |
+| --- | ---: |
+| Footprint after loading 50 blocks | 23.643 GiB |
+| Footprint with projected input | 25.113 GiB |
+| Peak process footprint | 37.946 GiB |
+| Lowest free plus file-backed memory | 5.57 GiB |
+| Lowest free disk space | 87.87 GiB |
+| H3 swap-ins at block check / after cleanup | 1.23 / 1.25 MiB |
+| System swap usage at start / peak | 0.545 / 5.474 GiB |
+| Cumulative system swap-outs | 5,140.88 MiB |
+
+macOS reported critical pressure from 29.085 s to 30.292 s, then warning
+pressure until 85.926 s. No stop condition triggered. The parent sampled
+apps 340 times during the run. Just before the output check, 77 of the 78
+initial app processes still matched. Summed resident memory for those
+processes fell from 3,715.1 to 3,709.0 MiB. Shared pages can count more
+than once. These counters cannot identify which processes wrote to swap.
+Two seconds after exit, pressure was normal, free plus file-backed memory
+was 40.21 GiB and system swap usage was 959.69 MiB.
+
+The observed peak was 2.054 GiB below the estimated 40 GiB. This result
+does not establish the peak or swap activity of later blocks or passes.

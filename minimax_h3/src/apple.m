@@ -12,10 +12,13 @@ static NSCache *graphs;
 
 // Gate long sequences conservatively. A backend that materializes the full
 // attention score matrix would need over 140 GiB at the native canvas.
-bool h3_gpu_long_sdpa(void) {
-    if ([NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){27,0,0}]) return [device supportsFamily:MTLGPUFamilyApple9];
+static bool supports_long_sdpa(id<MTLDevice> gpu) {
+    if ([NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){27,0,0}]) return [gpu supportsFamily:MTLGPUFamilyApple9];
     return false;
 }
+bool h3_gpu_long_sdpa(void) { return supports_long_sdpa(device); }
+// Preflight must not compile shaders or touch the active inference queue.
+bool h3_default_long_sdpa(void) { return supports_long_sdpa(MTLCreateSystemDefaultDevice()); }
 
 // Restrict the CPU/GPU balance to hardware measured with these BLAS kernels.
 bool h3_gpu_split_projections(void) {

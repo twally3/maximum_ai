@@ -724,7 +724,7 @@ mod tests {
             grid: [2, 2],
             frames: 124,
             steps: 3,
-            max_tokens: Target::DEFAULT_TOKENS,
+            max_tokens: Target::MAX_TOKENS,
         };
         let anchors = [Kind::First, Kind::Last].map(|kind| Condition {
             kind,
@@ -750,7 +750,7 @@ mod tests {
             grid: [1, 1],
             frames: 22,
             steps: 2,
-            max_tokens: Target::DEFAULT_TOKENS,
+            max_tokens: Target::MAX_TOKENS,
         };
         let refs = [
             (Kind::Image, 1, 0),
