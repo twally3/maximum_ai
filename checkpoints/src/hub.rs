@@ -8,11 +8,11 @@ use native::{
 };
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
-fn commit_id(value: &str) -> bool {
+pub(crate) fn commit_id(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn curl() -> Command {
+pub(crate) fn curl() -> Command {
     let mut command = Command::new("/usr/bin/curl");
     command.args([
         "-q",

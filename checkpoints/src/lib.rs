@@ -1,5 +1,7 @@
 //! Resolve and verify data-only model snapshots under the workspace's models/ directory.
 mod hub;
+mod pinned;
+pub use pinned::PinnedFiles;
 mod sha256;
 mod verify;
 

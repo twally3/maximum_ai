@@ -524,3 +524,89 @@ bad
 JOBS
 cmp "$out/first.png" "$out/last.png"
 ```
+
+## MiniMax H3
+
+The source was `minimax_h3_rs` at `436db554b2fb7c25b491648916aaae1e8ba64054`.
+Both release builds used Metal, Accelerate and the same packed first shard
+of `MiniMaxAI/MiniMax-H3` at `12253298adb81e36757eabebb81d2ba1c0cc70cc` on
+macOS 27.3.1. The [short checks](minimax_h3/README.md#short-checks) avoid
+end-to-end rendering. The benchmark feeds deterministic BF16 activations,
+rotary positions and modality rows to transformer block 0. It warms each
+shape once and synchronizes each of five timed passes. Median times exclude
+downloading, verification, packing and modulation table preparation.
+
+| Rows | Standalone median (ms) | Workspace median (ms) |
+| ---: | ---: | ---: |
+| 128 | 13.07 | 13.33 |
+| 1,024 | 71.53 | 70.79 |
+| 6,144 | 459.70 | 453.91 |
+
+The packed file matched byte for byte (SHA-256
+`8e3fd3dd6f987e186d6cc4735e55b5f3f434baf6463c1ee7098597caaed2c21b`).
+All 688,128 BF16 values of the 128-row output also matched (SHA-256
+`ee0da6abcf02cc21a9c0f37db579bce127cef0cf2a736ee12b5b64d72c24bd3d`).
+The stereo audio VAE test recovered the same 440 Hz and 660 Hz magnitudes
+(0.24786384 and 0.2457375). The raw prompt and visual span tests passed.
+The workspace additionally checked block 0 projections using the pinned
+Turbo 4 v0.1, Turbo 8 v1.2 and PDD base adapters and all eight pairs of PDD
+output heads. See [release pins](minimax_h3/src/releases.rs).
+
+After preparing the test subset, save the 128-row result with
+
+```sh
+mkdir -p outputs
+H3_COMPARE="$PWD/outputs/block.bf16" cargo test --release --offline --locked \
+  -p minimax_h3 --lib benchmark_block -- --ignored --nocapture
+shasum -a 256 outputs/block.bf16
+```
+
+### H3 component checks
+
+The [offline component tests](minimax_h3/README.md#full-component-checks-without-a-render)
+used the same verified cache for the workspace and a copy of the standalone
+source with test output capture. The encoder ran all 27 vision blocks and
+50 language layers used by H3 on a 256×256 red image with the prompt
+`A red wall`. All 75 × 5,120 BF16 values matched (RMS 54.736244). The measured
+encoder forward pass took 4.67 s in the workspace and 4.77 s in the standalone
+implementation, excluding checkpoint verification and tokenizer setup.
+
+The video VAE encoded and reconstructed 22 synthetic 96×64 frames with
+seed 0. The 4,032 FP32 latent values and 540,672 decoded BGRA bytes matched
+the original. Mean absolute error against the input was 0.773 on a 0–255
+scale. The paired decoder tile output also matched both the original and
+two independent tile evaluations.
+
+The six LightX2V Turbo and two Alibaba PAI PDD files all attached to
+their respective partitions (five base and three reference). Each changed
+the query projection in joint block 49 for the same eight input rows.
+The complete 8 × 7,168 BF16 result matched the standalone code for each
+adapter. Both PDD variants also matched all eight pairs of video and audio
+output heads, with 1,024 FP32 predictions per variant.
+
+The workspace tests took 17.11 s for the encoder, 10.85 s for the two VAE
+tests and 37.58 s for all eight adapters. These times include cache digest
+checks and exclude compilation, downloading and packing.
+
+These component checks do not establish bit identity on other GPUs.
+
+### H3 end-to-end render
+
+One offline T2VA run used the [benchmark script](minimax_h3/scripts/benchmark.sh)
+with the red locomotive prompt, seed 86, LightX2V Turbo 4 v0.1, four passes,
+512×288, 124 frames and residual reuse disabled. Use a fresh output directory
+to repeat the run.
+
+```sh
+H3_ADAPTER=turbo-4 H3_FRAMES=124 H3_OUTPUT=outputs/h3/repeat minimax_h3/scripts/benchmark.sh 512x288
+H3_FRAMES=124 minimax_h3/scripts/inspect.sh outputs/h3/repeat/512x288.mp4
+```
+
+The executable took 177.18 s wall time, excluding compilation. Checkpoint
+preparation and verification took 33.22 s. Generation and MP4 export took
+143.68 s, including 100.90 s for the four denoising passes. Peak memory
+footprint was 27.51 GiB.
+
+The inspector decoded 124 frames at 24 fps with zero timestamp errors and
+no adjacent duplicate luma frames. Decoded stereo audio lasted 5.1667 s
+and peaked at −4.50 dBFS. This single render covers one prompt and adapter.

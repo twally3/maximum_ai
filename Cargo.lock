@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "minimax_h3"
+version = "0.1.0"
+dependencies = [
+ "checkpoints",
+ "native",
+]
+
+[[package]]
 name = "native"
 version = "0.1.0"
 

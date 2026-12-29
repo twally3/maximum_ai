@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, path::Path};
 pub(crate) const MANIFEST: &str = "weights_manifest.json";
 pub(crate) const INDEX: &str = "model.safetensors.index.json";
 
-fn digest(path: &Path, expected: Option<&str>) -> Result<String> {
+pub(crate) fn digest(path: &Path, expected: Option<&str>) -> Result<String> {
     reject_link(path)?;
     if !path.is_file() {
         return Err(invalid(format!(

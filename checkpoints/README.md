@@ -12,6 +12,7 @@ Run the model CLI from the workspace root. A first run downloads model data and 
 | [SheetSage2](../sheetsage2/README.md) | SheetSage2 and MERT-v2-FullSong | [Adapter and parent](../sheetsage2/src/releases.rs) |
 | [Qwen3-TTS](../qwen3_tts/README.md) | Base, CustomVoice, VoiceDesign and Tokenizer-12Hz | [Speech models and tokenizer](../qwen3_tts/src/releases.rs) |
 | [Qwen Image 2.1](../qwen_image/README.md) | Turbo (default) or base Diffusers pipeline | [Component releases](../qwen_image/src/releases.rs) |
+| [MiniMax H3](../minimax_h3/README.md) | Shared Qwen3-VL and VAEs, base or reference transformer, optional LightX2V Turbo or PDD | [H3 and adapters](../minimax_h3/src/releases.rs) |
 | [Nemotron](../nemotron/README.md) | 3.5 ASR Streaming 0.6B Q8_0 GGUF | [Speech recognizer](../nemotron/src/releases.rs) |
 | [Parakeet](../parakeet/README.md) | TDT 0.6B v3 Q8_0 GGUF | [Speech recognizer](../parakeet/src/releases.rs) |
 
@@ -31,6 +32,7 @@ Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag a
 
 | CLI | Checkpoint | Source option | Revision option |
 | --- | --- | --- | --- |
+| MiniMax H3 | Pipeline | `--model` | `--revision` (pinned commit only) |
 | Nemotron and Parakeet | Speech recognizer | `--model` | `--revision` |
 | Qwen Image 2.1 | Pipeline | `--model` | `--revision` (pinned commit only) |
 | Qwen3-TTS | Speech model | `--model` | `--revision` |
@@ -45,6 +47,12 @@ Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag a
 Specify an `owner/model` ID or a directory under the workspace's `models/`. Default IDs select pinned commits. Other IDs default to `main`. Named revisions reuse the commit saved under `refs/`. Specify a commit to select another version. For local directories, an explicit revision must match `revision.txt`.
 
 Qwen Image accepts `turbo`, `base`, the pinned Hub IDs or an exact local copy under `models/`. Its two releases have different component layouts. Each requires the exact files and digests of one pinned revision.
+
+### Incremental H3 cache
+
+H3 uses [Cache::pinned_files](src/pinned.rs) to select files individually from a pinned release. The model requests only one transformer partition and at most one adapter per job. Each original downloads to a resumable staging file, passes SHA-256 verification and is published or converted before the next transfer. An interrupted transfer keeps its partial file. If a completed transfer fails verification or the server rejects the resume range, the resolver retries once from the beginning. Offline loads recheck the exact files requested. The presence of a revision directory alone does not indicate a complete pipeline.
+
+`PinnedFiles::converted` lets H3 pack newly fetched text and transformer shards into its private Q8 format. The resolver records the packed digest under `models/.derived/<source-sha256>.h3.sha256` before publishing the conversion. The resolver publishes this record and `revision.txt` atomically. Keep this trusted local record with your cache. A packed export without a matching record cannot be loaded. Existing raw files and explicit conversion inputs are preserved. Local exports never trigger downloads.
 
 ## Verify files
 

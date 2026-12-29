@@ -1,0 +1,347 @@
+use crate::{gpu::Tensor, quant};
+use std::{
+    cell::OnceCell, collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path, rc::Rc,
+};
+struct Entry {
+    f32_storage: bool,
+    q8: bool,
+    packed: OnceCell<Tensor>,
+    file: Rc<File>,
+    offset: u64,
+    shape: Vec<usize>,
+    data: OnceCell<Tensor>,
+}
+pub struct Weights {
+    entries: HashMap<String, Entry>,
+    pub(crate) deltas: HashMap<String, crate::adapter::Delta>,
+    pub(crate) metadata: HashMap<String, String>,
+}
+impl Weights {
+    pub fn count(&self, prefix: &str) -> usize {
+        self.entries
+            .keys()
+            .filter(|s| s.starts_with(prefix))
+            .count()
+    }
+    pub fn open(shards: &[std::path::PathBuf]) -> Self {
+        Self::files(shards.iter().cloned(), false)
+    }
+    pub fn adapter(path: &Path) -> Self {
+        Self::files(std::iter::once(path.to_owned()), true)
+    }
+    pub fn matches_bf16(&self, k: &str, shape: &[usize]) -> bool {
+        self.entries
+            .get(k)
+            .is_some_and(|e| !e.q8 && !e.f32_storage && e.shape == shape)
+    }
+    pub fn scalar_bf16(&self, k: &str) -> Option<f32> {
+        if !self.matches_bf16(k, &[1]) {
+            return None;
+        }
+        let e = &self.entries[k];
+        let mut bytes = [0; 2];
+        e.file.read_exact_at(&mut bytes, e.offset).ok()?;
+        Some(crate::gpu::fp(u16::from_le_bytes(bytes)))
+    }
+    fn files(paths: impl Iterator<Item = std::path::PathBuf>, adapter: bool) -> Self {
+        let mut metadata = HashMap::new();
+        let mut map = HashMap::new();
+        for path in paths {
+            let f = Rc::new(File::open(&path).unwrap());
+            let mut size = [0; 8];
+            f.read_exact_at(&mut size, 0).unwrap();
+            let len = u64::from_le_bytes(size);
+            assert!(len < 100_000_000, "Invalid safetensors header");
+            let mut bytes = vec![0; len as usize];
+            f.read_exact_at(&mut bytes, 8).unwrap();
+            let header = native::json::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            let total = f.metadata().unwrap().len();
+            for (name, item) in header.object().unwrap() {
+                if name == "__metadata__" {
+                    if adapter {
+                        for (key, value) in item.object().unwrap() {
+                            metadata.insert(key.clone(), value.string().unwrap().to_owned());
+                        }
+                    }
+                    continue;
+                }
+                let dtype = item.get("dtype").unwrap().string().unwrap();
+                let q8 = dtype == "H3Q8";
+                let f32_storage = match dtype {
+                    "BF16" | "H3Q8" => false,
+                    "F32" => true,
+                    dtype => panic!("Unsupported {dtype} weight {name}"),
+                };
+                let mut shape: Vec<_> = item
+                    .get("shape")
+                    .unwrap()
+                    .array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.usize().unwrap())
+                    .collect();
+                if adapter && shape.is_empty() && name.ends_with(".alpha") {
+                    shape.push(1);
+                }
+                let elements = shape
+                    .iter()
+                    .try_fold(1_usize, |n, d| n.checked_mul(*d))
+                    .expect("Weight size overflow");
+                assert!(
+                    !shape.is_empty() && elements > 0 && elements <= i32::MAX as usize,
+                    "Invalid shape for {name}"
+                );
+                if q8 {
+                    assert!(shape.len() == 2 && shape[0] % 32 == 0);
+                }
+                let off = item.get("data_offsets").unwrap().array().unwrap();
+                let offset = (8 + len).checked_add(off[0].u64().unwrap()).unwrap();
+                let end = (8 + len).checked_add(off[1].u64().unwrap()).unwrap();
+                assert_eq!(
+                    if q8 {
+                        elements as u64 / 32 * 36
+                    } else {
+                        (if f32_storage { 4 } else { 2 }) * elements as u64
+                    },
+                    end.checked_sub(offset).expect("Invalid data range")
+                );
+                assert!(end <= total, "Incomplete file {}", path.display());
+                assert!(
+                    map.insert(
+                        name.clone(),
+                        Entry {
+                            f32_storage,
+                            q8,
+                            packed: OnceCell::new(),
+                            file: f.clone(),
+                            offset,
+                            shape,
+                            data: OnceCell::new()
+                        }
+                    )
+                    .is_none(),
+                    "Duplicate weights in {}",
+                    path.display()
+                );
+            }
+        }
+        assert!(!map.is_empty(), "No checkpoint shards");
+        Self {
+            entries: map,
+            deltas: HashMap::new(),
+            metadata,
+        }
+    }
+    pub fn has(&self, k: &str) -> bool {
+        self.entries.contains_key(k)
+    }
+    pub fn shape(&self, k: &str) -> &[usize] {
+        &self.entries[k].shape
+    }
+    pub fn get(&self, k: &str) -> &Tensor {
+        let e = self
+            .entries
+            .get(k)
+            .unwrap_or_else(|| panic!("Missing weight {k}"));
+        assert!(!e.q8, "Packed weight {k} requires projection");
+        e.data.get_or_init(|| self.read_uncached(k))
+    }
+
+    pub fn read_uncached(&self, k: &str) -> Tensor {
+        let e = &self.entries[k];
+        Tensor::upload(
+            if e.q8 {
+                e.shape[0] / 32 * 18
+            } else {
+                e.shape[0]
+            },
+            e.shape[1..].iter().product(),
+            |words| {
+                if e.f32_storage {
+                    let mut buf = vec![0; 4 * words.len().min(1 << 20)];
+                    for (i, chunk) in words.chunks_mut(1 << 20).enumerate() {
+                        let bytes = &mut buf[..chunk.len() * 4];
+                        e.file
+                            .read_exact_at(bytes, e.offset + ((i as u64) << 22))
+                            .unwrap();
+                        for (word, b) in chunk.iter_mut().zip(bytes.as_chunks::<4>().0.iter()) {
+                            *word = crate::gpu::bf(f32::from_le_bytes(*b));
+                        }
+                    }
+                    return;
+                }
+                let buf = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        words.as_mut_ptr().cast(),
+                        std::mem::size_of_val(words),
+                    )
+                };
+                e.file.read_exact_at(buf, e.offset).unwrap();
+            },
+        )
+    }
+    pub fn linear(&self, x: &Tensor, k: &str) -> Tensor {
+        self.projection(k)(x)
+    }
+    // Keep the expanded matrix alive for the duration of a tiled projection.
+    pub fn projection<'a>(&'a self, k: &str) -> impl Fn(&Tensor) -> Tensor + use<'a> {
+        let bias = format!("{k}.bias");
+        let b = self.has(&bias).then(|| self.get(&bias));
+        let key = format!("{k}.weight");
+        let e = self
+            .entries
+            .get(&key)
+            .unwrap_or_else(|| panic!("Missing {key}"));
+        let stream = k.starts_with("model.language_model.layers.") || k.contains("adaln_proj");
+        let weight = if stream {
+            let w = self.read_uncached(&key);
+            if e.q8 { quant::expand(&w) } else { w }
+        } else if e.q8 || k.starts_with("transformer_blocks.") {
+            let packed = e.packed.get_or_init(|| {
+                let raw = self.read_uncached(&key);
+                if e.q8 { raw } else { quant::pack(raw) }
+            });
+            quant::expand(packed)
+        } else {
+            self.get(&key).clone()
+        };
+        let delta = self.deltas.get(k);
+        move |x| {
+            let out = x.linear(&weight, b);
+            if let Some(d) = delta {
+                d.apply(x, &out);
+            }
+            out
+        }
+    }
+    pub fn embeddings(&self, k: &str, ids: &[usize]) -> Tensor {
+        let e = &self.entries[k];
+        assert!(!e.f32_storage);
+        let d = e.shape[1];
+        Tensor::upload(ids.len(), d, |data| {
+            for (row, &id) in data.chunks_exact_mut(d).zip(ids) {
+                assert!(id < e.shape[0]);
+                let bytes =
+                    unsafe { std::slice::from_raw_parts_mut(row.as_mut_ptr().cast(), 2 * d) };
+                e.file
+                    .read_exact_at(bytes, e.offset + (2 * d * id) as u64)
+                    .unwrap();
+            }
+        })
+    }
+    pub fn floats(&self, k: &str) -> Vec<f32> {
+        let e = &self.entries[k];
+        assert!(e.f32_storage);
+        let mut v = vec![0f32; e.shape.iter().product()];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len() * 4) };
+        e.file.read_exact_at(bytes, e.offset).unwrap();
+        v
+    }
+}
+
+// H3 files use a safetensors-like index with a private H3Q8 storage tag.
+// Preserve the original shape, F32 layers, embeddings and small tensors.
+pub fn convert(input: &Path, output: &Path) -> native::Result<()> {
+    use crate::gpu;
+    use std::io::Write;
+    let w = Weights::files(std::iter::once(input.to_owned()), false);
+    let mut names: Vec<_> = w
+        .entries
+        .keys()
+        .filter(|k| {
+            if let Some(layer) = k.strip_prefix("model.language_model.layers.") {
+                return layer.split('.').next().unwrap().parse::<usize>().unwrap() < 50;
+            }
+            !k.starts_with("lm_head.")
+        })
+        .collect();
+    names.sort_by_key(|k| w.entries[*k].offset);
+    let mut off = 0;
+    let mut entries = vec![];
+    let mut jobs = vec![];
+    for k in names {
+        let e = &w.entries[k];
+        assert!(
+            !e.q8
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._".contains(c))
+        );
+        let n: usize = e.shape.iter().product();
+        let q = !e.f32_storage
+            && e.shape.len() == 2
+            && e.shape[0].is_multiple_of(32)
+            && (k.starts_with("transformer_blocks.")
+                || k.starts_with("model.language_model.layers."));
+        let (dtype, size) = if q {
+            ("H3Q8", n / 32 * 36)
+        } else if e.f32_storage {
+            ("F32", 4 * n)
+        } else {
+            ("BF16", 2 * n)
+        };
+        entries.push(format!(
+            r#""{k}":{{"dtype":"{dtype}","shape":{:?},"data_offsets":[{off},{}]}}"#,
+            e.shape,
+            off + size
+        ));
+        off += size;
+        jobs.push((k, q, size));
+    }
+    let header = format!("{{{}}}", entries.join(","));
+    let mut f = File::create_new(output)?;
+    f.write_all(&(header.len() as u64).to_le_bytes())?;
+    f.write_all(header.as_bytes())?;
+    for (k, q, size) in jobs {
+        if q {
+            let mat = quant::pack(w.read_uncached(k));
+            let words = mat.read();
+            assert_eq!(words.len() * 2, size);
+            f.write_all(unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size) })?;
+            drop(mat);
+            gpu::trim();
+        } else {
+            let e = &w.entries[k];
+            let mut buf = vec![0; size.min(8 << 20)];
+            for start in (0..size).step_by(buf.len()) {
+                let len = buf.len().min(size - start);
+                e.file
+                    .read_exact_at(&mut buf[..len], e.offset + start as u64)?;
+                f.write_all(&buf[..len])?;
+            }
+        }
+    }
+    f.sync_all()?;
+    drop(f);
+    Weights::files(std::iter::once(output.to_owned()), false);
+    Ok(())
+}
+
+#[test]
+fn text_conversion_keeps_layer_49_and_vision_but_drops_layer_50_and_head() -> native::Result<()> {
+    let dir = crate::test_dir::TestDir::new();
+    let input = dir.0.join("model.safetensors");
+    let output = dir.0.join("model.h3");
+    let header = br#"{
+        "model.language_model.layers.49.norm.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},
+        "model.language_model.layers.50.norm.weight":{"dtype":"BF16","shape":[1],"data_offsets":[2,4]},
+        "lm_head.weight":{"dtype":"BF16","shape":[1],"data_offsets":[4,6]},
+        "model.visual.patch_embed.weight":{"dtype":"F32","shape":[1],"data_offsets":[6,10]}
+    }"#;
+    let mut data = (header.len() as u64).to_le_bytes().to_vec();
+    data.extend_from_slice(header);
+    for value in [1., 2., 3.] {
+        data.extend_from_slice(&crate::gpu::bf(value).to_le_bytes());
+    }
+    data.extend_from_slice(&4.5_f32.to_le_bytes());
+    std::fs::write(&input, &data)?;
+    convert(&input, &output)?;
+    assert_eq!(std::fs::read(&input)?, data);
+    let converted = Weights::open(&[output]);
+    assert_eq!(converted.count(""), 2);
+    assert_eq!(
+        converted.scalar_bf16("model.language_model.layers.49.norm.weight"),
+        Some(1.)
+    );
+    assert_eq!(converted.floats("model.visual.patch_embed.weight"), [4.5]);
+    Ok(())
+}

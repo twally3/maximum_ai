@@ -97,3 +97,18 @@ the SigmaTaylorSeer reference.
 The weights are distributed separately under the Qwen Research License Agreement.
 See the pinned [base license](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/d26bb61231c349cf6b7896fa83353113880e1ba3/LICENSE)
 and [Turbo license](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/fc13ba1986fcb905854dc8de2f52eee395f49b5b/LICENSE).
+
+## MiniMax H3
+
+The [MiniMax H3 crate](minimax_h3/README.md) incorporates the Rust implementation
+from `minimax_h3_rs` revision `436db554b2fb7c25b491648916aaae1e8ba64054`.
+See the [Apache 2.0 license](minimax_h3/LICENSE-APACHE) and retained
+[notice](minimax_h3/NOTICE) for Diffusers, Transformers, MiniMax and Qwen credits.
+The workspace version integrates checkpoint verification, JSON, ICU, Accelerate
+and backend selection, and namespaces the native bridge.
+
+Weights and tokenizer data are distributed separately. See the MiniMax H3
+Community License Agreement for [MiniMax H3](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/LICENSE)
+and [LightX2V Turbo](https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e/LICENSE).
+The [Alibaba PAI PDD release](https://huggingface.co/alibaba-pai/MiniMax-H3-Acc-LoRAs/tree/335001fb9e5455d68a0caa18ec2e319072150328)
+lists its license as `other` and has no separate LICENSE file at this revision.

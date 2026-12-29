@@ -1,0 +1,15 @@
+[package]
+name = "minimax_h3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "MiniMax H3 video and stereo audio generation on Apple silicon"
+
+[features]
+default = ["metal"]
+metal = ["native/metal"]
+
+[dependencies]
+checkpoints.workspace = true
+native.workspace = true
