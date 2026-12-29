@@ -2,6 +2,7 @@ use crate::Result;
 use std::{
     cell::UnsafeCell,
     ffi::{CStr, c_void},
+    io::{self, Write},
     ptr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -332,7 +333,7 @@ pub(crate) fn listen(
     unsafe { signal(2, interrupt) };
     let mic = Microphone::open(device)?;
     let start = std::time::Instant::now();
-    let mut previous = String::new();
+    let mut out = io::stdout().lock();
     let mut captured = 0;
     eprintln!("Listening at 16 kHz mono. Press Ctrl-C to stop.");
     while RUNNING.load(Ordering::Relaxed)
@@ -344,17 +345,17 @@ pub(crate) fn listen(
             std::thread::sleep(std::time::Duration::from_millis(20));
             continue;
         }
-        let result = stream.feed(&samples)?;
-        if result.text != previous {
-            println!("{}", result.text);
-            previous = result.text;
+        let text = stream.feed_text(&samples)?;
+        if !text.is_empty() {
+            out.write_all(text.as_bytes())?;
+            out.flush()?;
         }
     }
     mic.stop()?;
     let tail = mic.drain()?;
     captured += tail.len();
-    stream.feed(&tail)?;
-    println!("{}", stream.finish()?.text);
+    out.write_all(stream.feed_text(&tail)?.as_bytes())?;
+    writeln!(out, "{}", stream.finish_text()?)?;
     eprintln!("Captured {:.2}s of audio", captured as f64 / 16000.);
     Ok(())
 }

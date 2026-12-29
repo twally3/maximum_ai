@@ -453,3 +453,22 @@ A temporary test build failed the upload after 100 encoder tensors.
 Automatic selection reverified the GGUF and transcribed the fixture on
 CPU. Both `--backend metal` and `--gpu 0` reported the failure. The Mac
 had one GPU. Unit tests simulated multiple devices with differing MPS support.
+
+### Incremental streaming output
+
+On the 408-second fixture, we redirected stdout and stderr separately for
+release builds with `--stream --backend metal --local-files-only --word-times`
+and the default context of 1. The original CLI copied the full transcript
+on every 100 ms feed and reprinted it whenever the text changed. Appending
+only new text, including the final flush, reduced stderr from 6,476,506
+to 7,349 bytes including diagnostics. The preview matched the 7,199-byte
+final text. Stdout, including all 1,200 word intervals, was byte-identical
+across builds. Inference took 29.48 s and 29.44 s respectively in these
+single runs.
+
+To isolate the cost of returning partial results, a CPU release build
+counted Rust allocations and reallocations after feeding six copies of
+the fixture (24 words, 86 tokens so far). On that stream, 1,000 calls
+to `feed(&[])` requested 30,000 allocations totaling 3,734,000 bytes.
+The same calls to `feed_text(&[])` requested zero. Empty feeds exclude
+audio processing and model inference from this comparison.

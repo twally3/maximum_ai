@@ -46,7 +46,7 @@ impl Model {
         mel.resize(mel.len() + padding * self.fe.mels, 0.);
         let enc = self.encode(&mel, self.prompt(language), self.cfg.right, None)?;
         decoder.step(self, &enc, 0);
-        Ok(decoder.finish(audio.len()))
+        Ok(decoder.finish(audio.len()).clone())
     }
     pub fn stream(&self, language: &str, right_context: Option<usize>) -> Result<Stream<'_>> {
         let right = right_context.unwrap_or(1);
@@ -88,15 +88,25 @@ pub struct Stream<'a> {
     finished: bool,
 }
 impl Stream<'_> {
+    /// Process audio and copy the full transcript so far, including any open word.
+    /// Use [`Self::feed_text`] for incremental text without a snapshot.
     pub fn feed(&mut self, samples: &[f32]) -> Result<Transcript> {
+        self.feed_text(samples)?;
+        Ok(self.decoder.partial())
+    }
+
+    /// Borrow only the text appended by this call, possibly empty or part of a word.
+    /// Concatenate these slices and [`Self::finish_text`] without extra separators.
+    pub fn feed_text(&mut self, samples: &[f32]) -> Result<&str> {
         if self.finished {
             return Err("Cannot feed a finished stream".into());
         }
         if samples.iter().any(|s| !s.is_finite()) {
             return Err("Non-finite audio samples".into());
         }
+        let start = self.decoder.text().len();
         self.push(samples)?;
-        Ok(self.decoder.partial())
+        Ok(&self.decoder.text()[start..])
     }
 
     // A long file or one large feed should not keep a second recording and
@@ -164,10 +174,19 @@ impl Stream<'_> {
         }
         Ok(())
     }
+    /// Return the complete transcript, even after [`Self::finish_text`].
     pub fn finish(&mut self) -> Result<Transcript> {
+        self.finish_text()?;
+        Ok(self.decoder.partial())
+    }
+
+    /// Flush pending audio and borrow just the newly appended text.
+    /// Returns an empty slice if the stream has already been finished.
+    pub fn finish_text(&mut self) -> Result<&str> {
         if self.finished {
-            return Ok(self.decoder.partial());
+            return Ok("");
         }
+        let start = self.decoder.text().len();
         let n = self.model.fe.mels;
         let chunk = 9 + self.model.cfg.sub * (1 + self.right);
         let shift = self.model.cfg.sub * (1 + self.right);
@@ -181,7 +200,7 @@ impl Stream<'_> {
             self.drain(true)?;
         }
         self.finished = true;
-        Ok(self.decoder.finish(samples))
+        Ok(&self.decoder.finish(samples).text[start..])
     }
 }
 

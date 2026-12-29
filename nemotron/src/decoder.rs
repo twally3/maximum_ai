@@ -179,6 +179,10 @@ impl Decoder {
             self.result.words.push(w);
         }
     }
+    // Emission only appends to this string, including within a word.
+    pub fn text(&self) -> &str {
+        &self.result.text
+    }
     pub fn partial(&self) -> Transcript {
         let mut r = self.result.clone();
         if let Some(w) = &self.word {
@@ -186,7 +190,7 @@ impl Decoder {
         }
         r
     }
-    pub fn finish(&mut self, samples: usize) -> Transcript {
+    pub fn finish(&mut self, samples: usize) -> &Transcript {
         self.flush_word();
         // Padding can emit a final token beyond the audio. Constrain that
         // interval to the last real encoder frame, including partial frames.
@@ -196,7 +200,7 @@ impl Decoder {
             word.start = word.start.min(last_frame);
             word.end = word.end.min(duration);
         }
-        self.result.clone()
+        &self.result
     }
 }
 
@@ -212,7 +216,7 @@ fn partial_words_tags_and_padding_do_not_duplicate_or_extend_final_words() {
     d.present(".", 6, 4);
     d.present(".", 6, 4);
     d.present("<en-US>", 1, 4);
-    let result = d.finish(3000);
+    let result = d.finish(3000).clone();
     assert_eq!(result.tokens, [1, 2, 3, 4, 5, 6, 6, 1]);
     assert_eq!(result.text, "Welcome home.");
     assert_eq!(result.languages, ["en-US"]);

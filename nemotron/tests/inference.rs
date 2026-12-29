@@ -99,6 +99,23 @@ fn check(backend: Backend) -> Result<()> {
         assert!(final_result.tokens.starts_with(&partial.tokens));
         assert_eq!(final_result, s.finish()?);
         assert!(s.feed(&[]).is_err());
+        assert_eq!(s.finish_text()?, "");
+
+        // Simulate microphone-sized feeds. Empty updates and the final flush
+        // must concatenate to exactly the same text as the snapshot API.
+        let mut live = model.stream("auto", Some(right))?;
+        assert!(live.feed_text(&[f32::NAN]).is_err());
+        let mut text = String::new();
+        for block in clip.chunks(256) {
+            text.push_str(live.feed_text(block)?);
+        }
+        assert_eq!(text, partial.text);
+        assert_eq!(live.feed_text(&[])?, "");
+        text.push_str(live.finish_text()?);
+        assert_eq!(text, final_result.text);
+        assert_eq!(live.finish_text()?, "");
+        assert!(live.feed_text(&[]).is_err());
+        assert_eq!(live.finish()?, final_result);
         if right == 1 {
             assert_eq!(final_result.tokens, IDS[..12]);
             assert_eq!(
@@ -115,13 +132,16 @@ fn check(backend: Backend) -> Result<()> {
     samples.extend([0.; 79]);
     let mut a = model.stream("en-US", None)?;
     let mut b = model.stream("en-US", Some(1))?;
+    let mut text = String::new();
     for (i, block) in samples.chunks(1600).enumerate() {
-        a.feed(block)?;
+        text.push_str(a.feed_text(block)?);
         if i == 1 {
             b.feed(&samples)?;
         }
     }
+    text.push_str(a.finish_text()?);
     let result = a.finish()?;
+    assert_eq!(text, result.text);
     assert_eq!(result, b.finish()?);
     check_words(&result, 6);
     for n in [0, 64, 160, 3840, 16000] {
@@ -158,6 +178,25 @@ fn long_file(backend: Backend) -> Result<()> {
 #[ignore = "requires cached Nemotron weights"]
 fn cpu_transcription() -> Result<()> {
     check(Backend::Cpu)
+}
+
+#[test]
+#[ignore = "requires cached Nemotron weights"]
+fn streaming_cli_emits_one_preview_including_the_final_flush() -> Result<()> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nemotron"))
+        .args([CLIP, "--stream", "--backend", "cpu", "--local-files-only"])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    let text = String::from_utf8(output.stdout)?;
+    assert_eq!(text, "Welcome to the library\n");
+    assert!(!stderr.contains('\r'));
+    assert_eq!(stderr.matches("Welcome").count(), 1);
+    assert!(
+        stderr.lines().any(|line| line == text.trim_end()),
+        "{stderr}"
+    );
+    Ok(())
 }
 
 #[test]

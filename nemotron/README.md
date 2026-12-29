@@ -25,8 +25,9 @@ cargo run --release -p nemotron -- outputs/mono.wav --language en-US --backend c
 ```
 
 The final text goes to stdout. With `--word-times`, each following line
-contains the start and end in milliseconds and the word. File streaming sends
-partial text to stderr. The CLI reports setup and inference times separately.
+contains the start and end in milliseconds and the word. With `--stream`,
+the CLI also writes one growing line to stderr, appending new text as it
+arrives. The CLI reports setup and inference times separately.
 `--language` defaults to `auto`. Unrecognized codes use the automatic prompt.
 A language tag or final punctuation can be absent, especially on short streams.
 When a recording fills the final attention chunk exactly, offline recognition
@@ -49,8 +50,8 @@ cargo run --release -p nemotron --example transcribe_live -- --right-ctx 3
 ```
 
 Allow microphone access in macOS when prompted. Omit `--device` to use the
-default input. Ctrl-C stops capture, drains queued samples and prints the
-final transcript. The live CLI prints cumulative partial text to stdout.
+default input. The live CLI writes new text to stdout as it arrives.
+Ctrl-C stops capture, drains queued samples and completes the same line.
 The file example is named `nemotron_file` to avoid a workspace binary name
 collision with Parakeet's `transcribe_file`.
 
@@ -105,9 +106,9 @@ fn main() -> Result<()> {
 
     let mut stream = model.stream("en-US", None)?;
     for block in samples.chunks(1600) {
-        let partial = stream.feed(block)?;
-        eprintln!("{}", partial.text);
+        eprint!("{}", stream.feed_text(block)?);
     }
+    eprintln!("{}", stream.finish_text()?);
     println!("{}", stream.finish()?.text);
     Ok(())
 }
@@ -120,8 +121,14 @@ the context for automatic streaming. Short files still use the offline preset.
 Reuse the model across recordings. `Model::load` retains the standalone
 CPU default and `Model::load_with_gpu` accepts a device index. Call
 `Model::languages` to list prompts. Each stream has independent caches.
-Feed any block size of finite 16 kHz mono samples. `finish` flushes pending
-words and returns the same result on subsequent calls. Further feeds fail.
+Feed any block size of finite 16 kHz mono samples. `feed_text` and
+`finish_text` borrow just the text added by that call. A slice may be empty
+or contain part of a word. Append it directly, including any spaces.
+Repeated calls to `finish_text` return an empty string.
+
+Use `feed` when you need an owned snapshot of the full transcript on each
+update. `finish` returns the complete transcript, including after
+`finish_text`. Either finish method closes the stream to further feeds.
 
 `Transcript` contains text, words, emitted language tags and token IDs.
 Word times in the Rust API are in seconds on the 80 ms encoder grid.

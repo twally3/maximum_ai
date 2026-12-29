@@ -176,15 +176,13 @@ fn run(live_example: bool) -> Result<()> {
     let start = Instant::now();
     let result = if opts.stream {
         let mut stream = model.stream(&opts.language, right)?;
-        let mut previous = String::new();
         for chunk in audio.chunks(1600) {
-            let p = stream.feed(chunk)?;
-            if p.text != previous {
-                eprint!("\r{}", p.text);
-                previous = p.text;
+            let text = stream.feed_text(chunk)?;
+            if !text.is_empty() {
+                eprint!("{text}");
             }
         }
-        eprintln!();
+        eprintln!("{}", stream.finish_text()?);
         stream.finish()?
     } else {
         model.transcribe_with_context(&audio, &opts.language, right)?
