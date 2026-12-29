@@ -97,10 +97,10 @@ Run each package separately so that Cargo cannot enable a feature through
 another workspace member. These standard tests do not require checkpoints.
 
 ```sh
-for package in checkpoints native parakeet qwen3_tts sheetsage2 yue2; do
+for package in checkpoints native nemotron parakeet qwen3_tts sheetsage2 yue2; do
     cargo test --offline --locked --all-targets -p "$package"
 done
-for package in native parakeet qwen3_tts sheetsage2 yue2; do
+for package in native nemotron parakeet qwen3_tts sheetsage2 yue2; do
     cargo test --offline --locked --all-targets -p "$package" --no-default-features
 done
 for feature in metal covers; do
@@ -343,3 +343,113 @@ after `Parakeet::from_options` and each call to `transcribe`. Footprint uses
 `ri_phys_footprint` and peak uses `ri_lifetime_max_phys_footprint` for the
 whole process. Warm timings pool runs 2 through 4. Text, token IDs and
 timestamps matched the prior build on each backend across all runs.
+
+## Nemotron 3.5 ASR
+
+Compared the Rust source at `nemotron_3_5_asr` revision
+`acea43ac62d5c608d197509bfcade701f9f647a0` with [Nemotron](nemotron/README.md)
+on an Apple M3 Max. Both used release builds, the same [pinned GGUF](nemotron/src/releases.rs),
+default CPU thread settings, CPU (`--gpu -1`) or Metal (`--gpu 0`), and
+16 kHz mono PCM16. The source checkout had no model file. The workspace
+resolver verified the download before either recognizer used it.
+
+### Speech and stream boundaries
+
+- The [fixture](parakeet/tests/fixtures/welcome.wav) says “Welcome to the
+  library.” Both implementations recognized all four words offline and at
+  every streaming context (0, 1, 3, 6 and 13). With 1,600 samples per feed
+  and automatic language selection, text, tokens and language tags matched
+  the source for each backend. The default stream omits the period and
+  language tag on this clip. Offline and context 13 include both.
+  The default stream and offline checks also matched with prompt `en-US`.
+- The original final word ends at 1.44 s offline and 1.52 s with default
+  streaming, past the 1.36 s recording. The port bounds final word times
+  to real audio, including the last partial frame. The other times matched.
+  Silence (one second) yielded no words or tokens.
+- Six consecutive copies exercise attention history rollover. At 300 copies
+  (408 s), both implementations switched automatically to cached streaming.
+  All 1,200 words matched the script after ignoring punctuation and case.
+  On each backend the port reproduced the source text, token IDs, language
+  tags and every word time. The last word ended at 407.92 s. The port
+  processes large feeds in blocks of at most one second to bound the audio
+  and mel buffers. It retains the source's complete-window STFT and mel
+  padding at the end of a stream.
+- On the [5.68 s Vivian clip](#varied-speech), the original and initial port
+  both ended at “ma” offline. Streaming recognized “map”. The 72 offline
+  encoder frames filled 18 attention chunks. The decoder emitted “ma”
+  in the last chunk and needed the next frame for “p” and the period.
+  The port now pads the mel features by one encoder frame when the last
+  chunk is full. Both backends return “map.” at 5.60–5.68 s.
+- To vary chunk alignment, we prepended 0–310 ms of silence in 10 ms steps
+  to the fixture and the Ryan and Vivian passages. Before the fix, 160 ms
+  cut “library” to “libra” and 80 ms cut “boarding” to “boar”. After the
+  fix, all 96 cases per backend matched the full scripts, including
+  punctuation, and returned the `en-US` tag. All word intervals stayed
+  within the recording. The inference tests cover the fixture with 80 ms
+  and 160 ms delays to exercise partial and full final chunks.
+
+[Inference tests](nemotron/tests/inference.rs) check the words against the
+known recording, compare token IDs and timings, vary feed boundaries, interleave
+streams, and check empty input, non-finite samples and repeated finalization.
+Run after caching the checkpoint.
+
+```sh
+cargo test --release --offline --locked -p nemotron --test inference -- --ignored --test-threads=1
+```
+
+### Setup and inference
+
+The test input is six gapless copies of the fixture (8.16 s). Read the WAV
+once, repeat the samples in memory and use `Model::load_with_gpu` on the same
+local file in each release build. The workspace load includes SHA-256
+verification. For each model call `transcribe(&samples, "auto")` four times,
+then create four independent default streams with 1,600 samples per feed.
+Time through `finish` including partial transcript generation. Exclude WAV
+input, downloads, model setup and printing from inference. Each of three fresh processes per backend ran the source first and then
+the port. The table gives medians in milliseconds. Warm rows pool calls
+two through four per mode across the three processes.
+
+| Stage | Original CPU | Workspace CPU | Original Metal | Workspace Metal |
+| --- | ---: | ---: | ---: | ---: |
+| Load | 316.1 | 765.1 | 573.0 | 1041.7 |
+| First offline inference | 424.5 | 428.3 | 180.1 | 169.5 |
+| Warm offline inference | 398.7 | 403.5 | 132.3 | 134.0 |
+| Warm streaming inference | 1185.8 | 1191.3 | 614.1 | 616.6 |
+
+Cached setup took about 0.45–0.47 s longer with verification and validation.
+Warm inference medians increased by 0.4–1.3% with overlapping ranges on
+both backends. These short runs do not establish a sustained slowdown.
+
+### Automatic streaming and Metal loading
+
+A follow-up on the same M3 Max used the 408-second fixture above with
+`--backend metal --local-files-only --word-times --right-ctx 13`. Without
+`--stream`, the original CLI used context 1 and returned the first word at
+480 ms. The corrected CLI used context 13 and returned it at 160 ms.
+All 1,200 word records and the final text matched explicit streaming at
+context 13 byte for byte. Compared with context 1, 871 intervals changed.
+Omitting the option preserved the original default output.
+
+| Run | Inference time |
+| --- | ---: |
+| Automatic before the fix, effective context 1 | 29.71 s |
+| Automatic after the fix, context 13 | 16.63 s |
+| Explicit streaming, context 13 | 16.73 s |
+
+These single-run times exclude loading. The speed difference reflects
+the larger streaming chunks. Context 13 also increases streaming latency.
+
+The Metal loader now releases each host tensor immediately after copying it.
+Using three fresh release processes per version, we sampled
+`proc_pid_rusage(RUSAGE_INFO_V4)` immediately after `Model::from_options`,
+before reading audio. The table gives median physical footprint in GiB.
+
+| Metal upload | Lifetime peak | After loading |
+| --- | ---: | ---: |
+| Keep all host encoder weights until the last upload | 6.005 | 3.677 |
+| Release host weights incrementally | 3.701 | 3.687 |
+
+A temporary test build failed the upload after 100 encoder tensors.
+Automatic selection reverified the GGUF and transcribed the fixture on
+CPU. Both `--backend metal` and `--gpu 0` reported the failure. The Mac
+had one GPU. Unit tests simulated multiple devices with differing MPS support.

@@ -1,3 +1,4 @@
+pub(crate) use native::tensor::normalize_row as normalize;
 use native::{checkpoint::half_to_float, tensor::gemm_cpu};
 
 #[repr(C)]
@@ -9,24 +10,6 @@ struct ImageBuffer {
 }
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
-    fn vDSP_sve(x: *const f32, stride: isize, sum: *mut f32, count: usize);
-    fn vDSP_vsadd(
-        x: *const f32,
-        stride: isize,
-        add: *const f32,
-        y: *mut f32,
-        y_stride: isize,
-        count: usize,
-    );
-    fn vDSP_measqv(x: *const f32, stride: isize, mean_square: *mut f32, count: usize);
-    fn vDSP_vsmul(
-        x: *const f32,
-        stride: isize,
-        scale: *const f32,
-        y: *mut f32,
-        y_stride: isize,
-        count: usize,
-    );
     fn vImageConvert_PlanarFtoPlanar16F(
         source: *const ImageBuffer,
         target: *const ImageBuffer,
@@ -188,19 +171,5 @@ pub(crate) fn half_inplace(x: &mut [f32]) {
             0,
             "Accelerate F32 conversion failed"
         );
-    }
-}
-
-// Match ggml's Accelerate normalization, including F32 reduction and scaling.
-pub(crate) fn normalize(row: &mut [f32]) {
-    let mut sum = 0.0;
-    let mut variance = 0.0;
-    unsafe {
-        vDSP_sve(row.as_ptr(), 1, &mut sum, row.len());
-        let shift = -sum / row.len() as f32;
-        vDSP_vsadd(row.as_ptr(), 1, &shift, row.as_mut_ptr(), 1, row.len());
-        vDSP_measqv(row.as_ptr(), 1, &mut variance, row.len());
-        let scale = 1.0 / (variance + 1e-5).sqrt();
-        vDSP_vsmul(row.as_ptr(), 1, &scale, row.as_mut_ptr(), 1, row.len());
     }
 }

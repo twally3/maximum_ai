@@ -1,5 +1,5 @@
+use crate::checkpoint::half_to_float;
 use crate::{Result, invalid};
-use native::checkpoint::half_to_float;
 use std::{
     collections::HashMap,
     fs::File,
@@ -8,7 +8,7 @@ use std::{
 };
 
 #[derive(Debug)]
-pub(crate) enum Value {
+pub enum Value {
     Integer(i64),
     Float(f64),
     Bool(bool),
@@ -41,7 +41,7 @@ impl Value {
         }
     }
 }
-pub(crate) struct Tensor {
+pub struct Tensor {
     pub dims: Vec<usize>,
     pub kind: u32,
     pub q8: Option<Vec<u8>>,
@@ -53,7 +53,7 @@ struct TensorInfo {
     kind: u32,
     offset: u64,
 }
-pub(crate) struct Gguf {
+pub struct Gguf {
     pub meta: HashMap<String, Value>,
     pub tensors: HashMap<String, Tensor>,
 }
@@ -112,7 +112,13 @@ fn value(r: &mut impl Read, t: u32, depth: usize) -> Result<Value> {
     })
 }
 impl Gguf {
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Read one verified GGUF. Check model metadata before allocating weights.
+    /// The caller selects tensors that need their packed Q8 blocks alongside FP32.
+    pub fn load(
+        path: &Path,
+        check: impl FnOnce(&Self) -> Result<()>,
+        keep_q8: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         let mut r = BufReader::new(File::open(path)?);
         if bytes::<4>(&mut r)? != *b"GGUF" {
             return Err(invalid("model is not a GGUF file"));
@@ -134,16 +140,11 @@ impl Gguf {
                 return Err(invalid("duplicate GGUF metadata key"));
             }
         }
-        if meta.get("asr.head_type").map(Value::string).transpose()? != Some("tdt") {
-            return Err(invalid("this runtime requires a Parakeet TDT v3 GGUF"));
-        }
-        if let Some(v) = meta.get("asr.encoder.q8_layout")
-            && v.string()? != "block_q8_0"
-        {
-            return Err(invalid(
-                "CUDA planar GGUF weights are unsupported; use block_q8_0",
-            ));
-        }
+        let mut model = Self {
+            meta,
+            tensors: HashMap::new(),
+        };
+        check(&model)?;
         let mut infos = Vec::new();
         for _ in 0..nt {
             let name = string(&mut r)?;
@@ -167,7 +168,8 @@ impl Gguf {
                 offset: u64le(&mut r)?,
             });
         }
-        let alignment = meta
+        let alignment = model
+            .meta
             .get("general.alignment")
             .map(Value::integer)
             .transpose()?
@@ -178,7 +180,7 @@ impl Gguf {
         let pos = r.stream_position()?;
         let base = pos.div_ceil(alignment as u64) * alignment as u64;
         let file_size = r.get_ref().metadata()?.len();
-        let mut tensors = HashMap::new();
+
         for info in infos {
             let n = info
                 .dims
@@ -237,12 +239,12 @@ impl Gguf {
                 }
                 _ => unreachable!(),
             }
-            let q8 = (info.kind == 8
-                && (info.name.starts_with("decoder.prediction.dec_rnn.lstm.")
-                    || info.name == "joint.pred.weight"
-                    || info.name == "joint.joint_net.2.weight"))
-                .then_some(raw);
-            if tensors
+            if data.iter().any(|v| !v.is_finite()) {
+                return Err(invalid(format!("non-finite weights in {}", info.name)));
+            }
+            let q8 = (info.kind == 8 && keep_q8(&info.name)).then_some(raw);
+            if model
+                .tensors
                 .insert(
                     info.name,
                     Tensor {
@@ -257,12 +259,26 @@ impl Gguf {
                 return Err(invalid("duplicate GGUF tensor name"));
             }
         }
-        Ok(Self { meta, tensors })
+        Ok(model)
     }
     pub fn get(&self, k: &str) -> Result<&Value> {
         self.meta
             .get(k)
             .ok_or_else(|| invalid(format!("missing model metadata {k}")))
+    }
+    pub fn tensor(&self, k: &str) -> Result<&Tensor> {
+        self.tensors
+            .get(k)
+            .ok_or_else(|| invalid(format!("missing model tensor {k}")))
+    }
+    pub fn int(&self, k: &str) -> Result<usize> {
+        self.get(k)?.integer()
+    }
+    pub fn strings(&self, k: &str) -> Result<Vec<String>> {
+        match self.get(k)? {
+            Value::Array(items) => items.iter().map(|v| Ok(v.string()?.to_owned())).collect(),
+            _ => Err(invalid(format!("expected string array {k}"))),
+        }
     }
     pub fn take(&mut self, k: &str) -> Result<Tensor> {
         self.tensors
@@ -302,12 +318,27 @@ mod tests {
         bytes.extend(0x3800u16.to_le_bytes());
         bytes.extend([254u8; 32]);
         fs::write(&path, &bytes)?;
-        let weight = Gguf::load(&path)?.take("joint.pred.weight")?;
+        let weight = Gguf::load(&path, |_| Ok(()), |_| true)?.take("joint.pred.weight")?;
         assert_eq!(weight.data, [-1.; 32]);
         assert_eq!(weight.q8.unwrap(), bytes[bytes.len() - 34..]);
+        let dense = Gguf::load(
+            &path,
+            |g| {
+                assert_eq!(g.get("asr.head_type")?.string()?, "tdt");
+                Ok(())
+            },
+            |_| false,
+        )?;
+        assert!(dense.tensor("joint.pred.weight")?.q8.is_none());
+        assert_eq!(dense.tensor("joint.pred.weight")?.data, weight.data);
+        let scale = bytes.len() - 34;
+        bytes[scale..scale + 2].copy_from_slice(&0x7c00u16.to_le_bytes());
+        fs::write(&path, &bytes)?;
+        assert!(Gguf::load(&path, |_| Ok(()), |_| true).is_err());
+        bytes[scale..scale + 2].copy_from_slice(&0x3800u16.to_le_bytes());
         bytes.pop();
         fs::write(&path, &bytes)?;
-        assert!(Gguf::load(&path).is_err());
+        assert!(Gguf::load(&path, |_| Ok(()), |_| true).is_err());
         Ok(())
     }
 }

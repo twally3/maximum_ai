@@ -1,0 +1,15 @@
+[package]
+name = "nemotron"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "File and streaming speech recognition with NVIDIA Nemotron 3.5 ASR"
+
+[features]
+default = ["metal"]
+metal = ["native/metal"]
+
+[dependencies]
+checkpoints.workspace = true
+native.workspace = true

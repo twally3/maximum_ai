@@ -72,3 +72,16 @@ and [notice including the MIT terms](parakeet/NOTICE).
 
 NVIDIA's [Parakeet TDT 0.6B v3 weights](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/tree/541d1f99c6b0c3cd0b11a95167540bb8edefd82b)
 are downloaded separately under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## Nemotron 3.5 ASR
+
+The [Nemotron crate](nemotron/README.md) incorporates `nemotron_3_5_asr`
+revision `acea43ac62d5c608d197509bfcade701f9f647a0`, adapted from NVIDIA
+[NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) under Apache 2.0.
+See the retained [license](nemotron/LICENSE) and [notices](nemotron/NOTICE)
+for the NVIDIA attribution and MIT terms for parakeet.cpp and ggml.
+The shared WAV and GGUF readers and Accelerate normalization in `native`
+come from the Parakeet port described above.
+
+NVIDIA distributes the [Nemotron 3.5 ASR Streaming 0.6B weights](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/tree/ea30d66debe3740a08b573244286791d423d6b3e)
+separately under the NVIDIA Open Model License (OpenMDW 1.1).

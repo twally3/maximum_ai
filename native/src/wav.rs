@@ -1,7 +1,7 @@
 use crate::{Result, invalid};
 use std::path::Path;
 
-/// Read the same 16 kHz mono PCM16 / float32 RIFF WAV formats as transcribe_file.cpp.
+/// Read 16 kHz mono PCM16 or float32 RIFF WAV without conversion.
 pub fn read_wav(path: impl AsRef<Path>) -> Result<Vec<f32>> {
     decode(&std::fs::read(path)?)
 }

@@ -7,6 +7,8 @@ Shared macOS operations for the [maximum_ai workspace](../README.md). This libra
 | [tensor](src/tensor.rs) | Row-major FP32 tensors, BF16 rounding, activations, matrix multiplication and tiled attention |
 | [runtime](src/runtime.rs) | Per-model backend and attention settings |
 | [checkpoint](src/checkpoint.rs) | Memory-mapped safetensors, shard lists, tensor shapes and FP32, FP16 and BF16 data |
+| [gguf](src/gguf.rs) | GGUF metadata and tensors with optional packed Q8_0 retention |
+| [wav](src/wav.rs) | Strict 16 kHz mono PCM16 and float32 WAV input for speech recognizers |
 | [audio](src/audio.rs) | Core Audio decoding, mono resampling and FLAC output |
 | [icu](src/icu.rs) | NFC normalization and regular expression matching for YuE2 and Qwen3-TTS |
 | [json](src/json.rs) | Parsing, validation and serialization of JSON data |
@@ -38,6 +40,11 @@ fn compute_for_model(requested: ComputeConfig) -> Result<ComputeConfig> {
 }
 ```
 
+Models that own a separate Metal queue and select a specific GPU can call
+`ComputeConfig::resolve_features` to apply the same feature and backend rules.
+Check MPS support and queue creation on the selected device. The shared
+`metal_enabled()` query tests the system default GPU.
+
 ## Metal operations
 
 [build.rs](build.rs) uses [metal_build.rs](metal_build.rs) to compile the Objective-C bridge with system Clang and embed [attention.metal](src/attention.metal). The CPU-only build skips these steps. Accelerate remains available in both builds.
@@ -46,7 +53,7 @@ The [bridge interface](src/metal.h) exposes the device queue, reusable buffers, 
 
 Keep model-specific operations in the model crate. For example, [YuE2](../yue2/src/apple) builds its own transformer kernels and VAE graph. [SheetSage2](../sheetsage2/src/ops.rs) uses shared operations without linking MPSGraph. [Qwen3-TTS](../qwen3_tts/src/apple) keeps its device buffers, command batching, codebook operations and sampling kernels local. It uses the shared Accelerate projections and reads audio at the original sample rate before resampling.
 
-[Parakeet](../parakeet/README.md) uses shared Accelerate matrix multiplication and FP16 decoding. Its GGUF loader, strict WAV input, Q8 arithmetic and full-pass Metal encoder stay with the model.
+[Parakeet](../parakeet/README.md) and [Nemotron](../nemotron/README.md) share WAV input, GGUF parsing, FP16 decoding, Accelerate projections and row normalization. Each model checks its own metadata, selects which tensors retain packed Q8 blocks and implements its encoder, decoder and Metal kernels. Resolve the GGUF with `Cache::resolve_gguf` before calling `Gguf::load`.
 
 ## Tests
 

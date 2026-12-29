@@ -32,6 +32,7 @@ unsafe extern "C" {
         n: usize,
     );
     fn vDSP_maxv(a: *const f32, stride: isize, c: *mut f32, n: usize);
+    fn vDSP_measqv(x: *const f32, stride: isize, mean_square: *mut f32, count: usize);
     fn vDSP_sve(a: *const f32, stride: isize, c: *mut f32, n: usize);
 }
 #[cfg(feature = "metal")]
@@ -231,6 +232,21 @@ pub fn round_slice(v: &mut [f32]) {
         *x = round_bf16(*x);
     }
 }
+/// Center a nonempty row and divide by sqrt(variance + 1e-5) with FP32 reductions.
+pub fn normalize_row(row: &mut [f32]) {
+    assert!(!row.is_empty());
+    let mut sum = 0.0;
+    let mut variance = 0.0;
+    unsafe {
+        vDSP_sve(row.as_ptr(), 1, &mut sum, row.len());
+        let shift = -sum / row.len() as f32;
+        vDSP_vsadd(row.as_ptr(), 1, &shift, row.as_mut_ptr(), 1, row.len());
+        vDSP_measqv(row.as_ptr(), 1, &mut variance, row.len());
+        let scale = 1.0 / (variance + 1e-5).sqrt();
+        vDSP_vsmul(row.as_ptr(), 1, &scale, row.as_mut_ptr(), 1, row.len());
+    }
+}
+
 pub fn silu(v: f32) -> f32 {
     v / (1. + (-v).exp())
 }

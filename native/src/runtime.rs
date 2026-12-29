@@ -66,24 +66,30 @@ impl ComputeConfig {
     /// Use the calling project's feature set. Another workspace member can
     /// enable Metal on the shared native crate through Cargo feature unification.
     pub fn resolve(self, metal_compiled: bool) -> Result<Self> {
+        let config = self.resolve_features(metal_compiled)?;
+        if (config.backend == Backend::Metal || config.attention == Attention::Tiled)
+            && !tensor::metal_available()
+        {
+            return Err(invalid("No compatible Metal device available"));
+        }
+        Ok(config)
+    }
+
+    /// Apply backend and feature policy without probing the system default GPU.
+    /// Callers that select their own device must check it before using Metal.
+    pub fn resolve_features(self, metal_compiled: bool) -> Result<Self> {
         if self.backend == Backend::Cpu && self.attention == Attention::Tiled {
             return Err(invalid(
                 "Tiled Metal attention conflicts with the CPU backend",
             ));
         }
-        if self.backend == Backend::Metal || self.attention == Attention::Tiled {
-            if !metal_compiled || !cfg!(feature = "metal") {
-                return Err(invalid("This setting requires the 'metal' feature"));
-            }
-            if !tensor::metal_available() {
-                return Err(invalid("No compatible Metal device available"));
-            }
+        if metal_compiled && cfg!(feature = "metal") {
+            return Ok(self);
         }
-        Ok(if metal_compiled && cfg!(feature = "metal") {
-            self
-        } else {
-            Self::CPU
-        })
+        if self.backend == Backend::Metal || self.attention == Attention::Tiled {
+            return Err(invalid("This setting requires the 'metal' feature"));
+        }
+        Ok(Self::CPU)
     }
 
     pub fn metal_enabled(self) -> bool {
@@ -129,6 +135,23 @@ mod tests {
             assert!(compute.resolve(false).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn custom_device_policy_checks_features_without_default_gpu() {
+        let required = ComputeConfig {
+            backend: Backend::Metal,
+            ..Default::default()
+        };
+        assert!(required.resolve_features(false).is_err());
+        assert_eq!(
+            required.resolve_features(true).is_ok(),
+            cfg!(feature = "metal")
+        );
+        assert_eq!(
+            ComputeConfig::default().resolve_features(false).unwrap(),
+            ComputeConfig::CPU
+        );
     }
 
     #[test]

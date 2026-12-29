@@ -683,7 +683,27 @@ impl Parakeet {
     }
 
     pub(crate) fn from_verified_file(path: &std::path::Path) -> Result<Self> {
-        let g = &mut Gguf::load(path)?;
+        let g = &mut Gguf::load(
+            path,
+            |g| {
+                if g.get("asr.head_type")?.string()? != "tdt" {
+                    return Err(invalid("this runtime requires a Parakeet TDT v3 GGUF"));
+                }
+                if let Some(v) = g.meta.get("asr.encoder.q8_layout")
+                    && v.string()? != "block_q8_0"
+                {
+                    return Err(invalid(
+                        "CUDA planar GGUF weights are unsupported; use block_q8_0",
+                    ));
+                }
+                Ok(())
+            },
+            |name| {
+                name.starts_with("decoder.prediction.dec_rnn.lstm.")
+                    || name == "joint.pred.weight"
+                    || name == "joint.joint_net.2.weight"
+            },
+        )?;
         let d = g.get("asr.encoder.d_model")?.integer()?;
         let ff = g.get("asr.encoder.d_ff")?.integer()?;
         let n = g.get("asr.encoder.n_layers")?.integer()?;
@@ -712,13 +732,7 @@ impl Parakeet {
         if blank >= vocab_size || max_symbols == 0 || max_frames == 0 {
             return Err(invalid("invalid TDT decoder geometry"));
         }
-        let vocab = match g.get("asr.tokenizer.vocab")? {
-            Value::Array(a) => a
-                .iter()
-                .map(|v| Ok(v.string()?.to_owned()))
-                .collect::<Result<Vec<_>>>()?,
-            _ => return Err(invalid("missing tokenizer vocabulary")),
-        };
+        let vocab = g.strings("asr.tokenizer.vocab")?;
         if vocab.len() + 1 != vocab_size || blank != vocab.len() {
             return Err(invalid("invalid TDT vocabulary"));
         }

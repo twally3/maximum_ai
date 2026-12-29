@@ -182,3 +182,15 @@ fn tiled_attention_matches_scalar_reference() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn row_normalization_centers_and_scales() {
+    let mut row = [1., 3., 5.];
+    normalize_row(&mut row);
+    let expected = 2.0 / (8.0f32 / 3.0 + 1e-5).sqrt();
+    assert!((row[0] + expected).abs() < 1e-6 && (row[2] - expected).abs() < 1e-6);
+    assert_eq!(row[1], 0.);
+    let mut flat = [4.; 8];
+    normalize_row(&mut flat);
+    assert_eq!(flat, [0.; 8]);
+}

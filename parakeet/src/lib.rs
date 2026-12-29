@@ -1,7 +1,7 @@
 //! Offline macOS speech recognition with NVIDIA Parakeet TDT 0.6B v3.
-pub mod audio;
+pub use native::wav as audio;
 mod features;
-mod gguf;
+use native::gguf;
 mod math;
 #[cfg(feature = "metal")]
 mod metal;
@@ -97,7 +97,3 @@ fn metal_requires_this_crates_feature_before_checkpoint_access() {
     .expect("Metal must be rejected");
     assert!(error.to_string().contains("'metal' feature"));
 }
-
-#[cfg(test)]
-#[path = "../../native/src/test_dir.rs"]
-mod test_dir;
