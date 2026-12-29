@@ -31,7 +31,7 @@ The square, edit, wide, long and mixed workload PNGs matched byte for byte acros
 
 The block benchmark alternates execution order across six pairs, using the same Turbo block weights, synthetic inputs and 24 cached tokens. Medians exclude loading and packing. All BF16 output values matched in both shapes. Single-block timings do not capture the power, memory or loading costs of a complete generation.
 
-For dense attention the MPSGraph median was 600.67 ms and the custom Metal median was 888.18 ms. The default keeps MPSGraph for dense queries. Set `QWEN_METAL_SDPA=1` only to exercise the alternate path. Its floating-point reduction order can affect the output.
+For dense attention the MPSGraph median was 600.67 ms and the custom Metal median was 888.18 ms. The default keeps MPSGraph for dense queries. Use `--attention full --sdpa metal` with the workspace CLI to exercise the alternate path. Its floating-point reduction order can affect the output.
 
 ## Reproduction
 

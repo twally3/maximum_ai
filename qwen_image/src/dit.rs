@@ -1,4 +1,5 @@
 use crate::{
+    Attention, Precision, Sdpa,
     gpu::{self, Tensor, bf, fp},
     packed::Block,
     tokenizer::Prompt,
@@ -65,8 +66,6 @@ fn modulation(w: &Weights, t: f32) -> (Tensor, Tensor) {
     )
 }
 
-use crate::Attention;
-
 enum Pass<'a> {
     Prefix(&'a Tensor),
     Target(Attention, usize),
@@ -76,15 +75,15 @@ type Cache = Vec<(Tensor, Tensor)>;
 pub struct Denoiser {
     weights: Weights,
     layers: [OnceCell<Block>; 32],
-    metal_sdpa: bool,
-    precision: crate::Precision,
+    sdpa: Sdpa,
+    precision: Precision,
 }
 impl Denoiser {
-    pub fn new(weights: Weights, precision: crate::Precision) -> Self {
+    pub fn new(weights: Weights, precision: Precision, sdpa: Sdpa) -> Self {
         Self {
             weights,
             precision,
-            metal_sdpa: std::env::var("QWEN_METAL_SDPA").as_deref() == Ok("1"),
+            sdpa,
             layers: std::array::from_fn(|_| OnceCell::new()),
         }
     }
@@ -143,8 +142,10 @@ impl Denoiser {
                     out
                 }
                 Pass::Target(Attention::Merge, width) => q.merged_attention(&k, &v, width),
-                Pass::Target(Attention::Full, _) if self.metal_sdpa => q.stream(&k, &v, None),
-                Pass::Target(Attention::Full, _) => q.dense(&k, &v, 128),
+                Pass::Target(Attention::Full, _) => match self.sdpa {
+                    Sdpa::MpsGraph => q.dense(&k, &v, 128),
+                    Sdpa::Metal => q.stream(&k, &v, None),
+                },
             };
             x = x.gated(&block.output(&a), m, 4096);
             x = x.gated(&block.mlp(&x.adaptive(m, 8192)), m, 12288);

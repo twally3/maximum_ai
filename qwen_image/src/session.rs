@@ -39,14 +39,17 @@ impl Session {
             "Checkpoint verified in {:.2}s",
             start.elapsed().as_secs_f32()
         );
-        let precision = options.precision;
         Ok(Self {
             text_residency: None,
             dit_residency: None,
             scheduler: sampling::Scheduler::load(snapshot.path())?,
             tokenizer: Tokenizer::load(snapshot.path())?,
             text: Some(Weights::open(&snapshot, "text_encoder")?),
-            denoiser: dit::Denoiser::new(Weights::open(&snapshot, "transformer")?, precision),
+            denoiser: dit::Denoiser::new(
+                Weights::open(&snapshot, "transformer")?,
+                options.precision,
+                options.sdpa,
+            ),
             vae: Vae::open(&snapshot)?,
             _device: device,
         })

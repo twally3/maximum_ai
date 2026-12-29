@@ -30,6 +30,30 @@ pub enum Attention {
     Full,
     Merge,
 }
+
+/// Implementation of full target attention, selected when the session opens.
+/// Merged queries and prefix attention use their own paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sdpa {
+    #[default]
+    MpsGraph,
+    Metal,
+}
+
+impl std::str::FromStr for Sdpa {
+    type Err = native::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "mpsgraph" => Ok(Self::MpsGraph),
+            "metal" => Ok(Self::Metal),
+            _ => Err(invalid(format!(
+                "Expected mpsgraph or metal for --sdpa, got {s:?}"
+            ))),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Reuse {
     #[default]
@@ -46,6 +70,7 @@ pub struct LoadOptions {
     pub local_files_only: bool,
     pub backend: Backend,
     pub precision: Precision,
+    pub sdpa: Sdpa,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +111,7 @@ impl Default for LoadOptions {
             local_files_only: false,
             backend: Backend::Auto,
             precision: Precision::Bf16,
+            sdpa: Sdpa::default(),
         }
     }
 }
@@ -302,6 +328,7 @@ mod tests {
             r#"{"prompt":"test","output":"a","seed":4294967296}"#,
             r#"{"prompt":"test","output":"a","steps":0}"#,
             r#"{"prompt":"hi","output":"a","weights":"q8"}"#,
+            r#"{"prompt":"hi","output":"a","sdpa":"metal"}"#,
             r#"{"prompt":"hi","output":"a","cache":2}"#,
             "[]",
             r#"{"prompt":"missing output"}"#,

@@ -54,7 +54,7 @@ Use the same prompt conventions as the [official examples](https://github.com/Qw
 
 ### Persistent sessions
 
-Use `--session` to run different requests on one checkpoint. The process reads one JSON object per line on stdin and processes them in order. A later edit can use an earlier output. Close stdin to end the session.
+Use `--session` to run different requests on one checkpoint. Select `--weights` and `--sdpa` when opening the session. Each JSON request can choose its own `cache` and `attention`. The process reads one JSON object per line on stdin and processes them in order. A later edit can use an earlier output. Close stdin to end the session.
 
 ```sh
 target/release/qwen_image --model turbo --session <<'EOF'
@@ -75,11 +75,12 @@ Session mode keeps the tokenizer, model weights and a bounded cache of compiled 
 `generate_once` consumes the session and can free the text encoder early. For consecutive requests, use `Session::generate(&mut self, &Request)`. Only one session can own the GPU queue per process.
 
 ```rust
-use qwen_image::{LoadOptions, Request, Result, Session};
+use qwen_image::{LoadOptions, Request, Result, Sdpa, Session};
 
 fn main() -> Result<()> {
     let session = Session::open(&LoadOptions {
         local_files_only: true,
+        sdpa: Sdpa::MpsGraph, // Use Sdpa::Metal for the custom kernel.
         ..Default::default()
     })?;
     session.generate_once(&Request {
@@ -93,7 +94,7 @@ fn main() -> Result<()> {
 
 ### Optional speed and memory settings
 
-Both the original base and Turbo checkpoints work with all settings. The defaults are `--weights bf16 --cache off --attention full`. All options leave the checkpoint files unchanged.
+Both the original base and Turbo checkpoints work with all settings. The defaults are `--weights bf16 --cache off --attention full --sdpa mpsgraph`. All options leave the checkpoint files unchanged.
 
 | Option | Effect |
 |---|---|
@@ -101,6 +102,8 @@ Both the original base and Turbo checkpoints work with all settings. The default
 | `--cache balanced` | Reuse two of eight Turbo predictions or 14 of 40 base predictions. |
 | `--cache taylor` | Use SigmaTaylorSeer for a fast preview. Evaluate the denoiser four times on Turbo or 22 times on a 40-step base job. |
 | `--attention merge` | Reduce target attention queries by 25% per layer. This is an independent approximation intended for large images. |
+| `--sdpa mpsgraph` | Use Apple's MPSGraph implementation of scaled dot-product attention for full target queries. |
+| `--sdpa metal` | Use the custom tiled Metal kernel for full target queries. Floating-point rounding can change pixels even with the same seed. |
 | `--weights q8` | Store the large diffusion projections as 8-bit codes with BF16 endpoints for each group of 32 weights. |
 | `--weights q4` | Use 4-bit codes with the same group size. This saves more memory and can change fine details and composition. |
 
@@ -115,7 +118,9 @@ target/release/qwen_image --model turbo --weights q8 --session <<'EOF'
 EOF
 ```
 
-Choose weight storage once at process startup. In a session, each line accepts `cache` and `attention` strings with the same defaults as the CLI. This job requests a 2K Taylor preview.
+Both SDPA implementations run on the GPU. The selection applies only to `--attention full` during denoising. With `--attention merge`, the reduced queries always use MPSGraph. Prefix attention, the encoder and the VAE are unchanged. To compare the custom kernel with the default, add `--sdpa metal` to the first generation example.
+
+In a session, each line accepts `cache` and `attention` strings with the same defaults as the CLI. This job requests a 2K Taylor preview.
 
 ```json
 {"prompt":"A red fishing boat on an alpine lake at dawn","ratio":"16:9","cache":"taylor","attention":"full","output":"outputs/lake-preview.png"}
@@ -153,7 +158,7 @@ Available memory can impose a lower limit. The 32-layer prefix cache uses 512 Ki
 * `tokenizer.rs` uses the checkpoint's byte-level BPE vocabulary, merge order, Unicode normalization and split pattern. `encoder.rs` implements the vision tower, DeepStack features, interleaved M-RoPE and pre-final-norm decoder states.
 * `dit.rs` interleaves reference latents with text, applies the block-causal attention limits, and computes the time-zero prefix once. Subsequent passes use the cached keys and values and, by default, full target attention.
 * `packed.rs` transposes BF16 diffusion weights once as each block loads. It combines the three attention projections and the gate and up projections, reducing seven large matrix multiplications to four per block. A Metal kernel normalizes and rotates Q and K and writes target K and V directly after the cached prefix.
-* `attention.metal` streams 8-query by 16-key tiles. At 8192 prefix tokens or more, the denoiser first packs K and V into SIMD matrix order. Short prefixes avoid the packing cost. Dense target attention defaults to MPSGraph. With full attention, set `QWEN_METAL_SDPA=1` to benchmark the alternative Metal implementation. It computes full attention with a different reduction order and can change pixels.
+* `attention.metal` streams 8-query by 16-key tiles. At 8192 prefix tokens or more, the denoiser first packs K and V into SIMD matrix order. Short prefixes avoid the packing cost. The same tiling is used for full target attention with `--sdpa metal`.
 * `sampling.rs` implements the CPU MT19937 and Box-Muller noise order and Euler schedule. `vae.rs` implements the single-frame RGBA encoder and decoder.
 * `gpu.rs`, `kernels.metal` and `apple.m` provide BF16 tensor storage, graph caching, matrix multiplication, convolution, attention, normalization and image I/O.
 

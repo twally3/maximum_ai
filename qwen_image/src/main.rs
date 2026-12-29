@@ -8,6 +8,7 @@ qwen_image [options] --session  (one JSON request per line on stdin)
   --local-files-only Disable downloads
   --backend BACKEND  auto or metal (Apple silicon, macOS 15+)
   --weights MODE     DiT weight storage (bf16, q8, q4). Fixed for a session
+  --sdpa MODE        Full target attention (mpsgraph default, metal). Fixed for a session
   --image FILE       Reference image, repeat in order up to 10 times
   --ratio W:H        One of 1:1 4:3 3:4 3:2 2:3 16:9 9:16 (2K)
   --size WIDTHxHEIGHT  Explicit dimensions, multiples of 32
@@ -84,6 +85,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(LoadOptions, Option<
                         | "--revision"
                         | "--backend"
                         | "--weights"
+                        | "--sdpa"
                         | "--prompt"
                         | "--image"
                         | "--size"
@@ -103,6 +105,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(LoadOptions, Option<
             "--revision" => load.revision = Some(value),
             "--backend" => load.backend = value.parse()?,
             "--weights" => load.precision = value.parse()?,
+            "--sdpa" => load.sdpa = value.parse()?,
             _ => job.push((key, value)),
         }
     }
@@ -118,6 +121,21 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(LoadOptions, Option<
         },
     ))
 }
+#[test]
+fn sdpa_selection_is_independent_of_query_merging() {
+    use qwen_image::{Attention, Sdpa};
+    let parse_args = |s: &str| parse(s.split_whitespace().map(String::from)).unwrap();
+    assert_eq!(parse_args("--prompt test").0.sdpa, Sdpa::MpsGraph);
+    assert_eq!(
+        parse_args("--sdpa mpsgraph --session").0.sdpa,
+        Sdpa::MpsGraph
+    );
+    assert_eq!(parse_args("--session --sdpa metal").0.sdpa, Sdpa::Metal);
+    let (load, job) = parse_args("--sdpa metal --attention merge --prompt test");
+    assert_eq!(load.sdpa, Sdpa::Metal);
+    assert_eq!(job.unwrap().attention, Attention::Merge);
+}
+
 #[test]
 fn session_options_are_process_wide() {
     use qwen_image::{Backend, Precision};

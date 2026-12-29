@@ -13,6 +13,7 @@ fn help_and_invalid_requests_do_not_need_a_device_or_checkpoint() {
     let usage = run(&["--help"]);
     assert!(usage.status.success());
     assert!(String::from_utf8_lossy(&usage.stdout).contains("--local-files-only"));
+    assert!(String::from_utf8_lossy(&usage.stdout).contains("--sdpa"));
     for (args, expected) in [
         (
             &["--prompt", "test", "--backend", "cpu"][..],
@@ -28,6 +29,18 @@ fn help_and_invalid_requests_do_not_need_a_device_or_checkpoint() {
             "reference resolution",
         ),
         (&["--session", "--weights", "bad"], "Expected bf16"),
+        (
+            &["--session", "--sdpa", "bad"],
+            "Expected mpsgraph or metal",
+        ),
+        (
+            &["--sdpa", "--local-files-only"],
+            "Missing value for --sdpa",
+        ),
+        (
+            &["--prompt", "--sdpa", "metal"],
+            "Missing value for --prompt",
+        ),
         (
             &["--prompt", "test", "--image", "--local-files-only"],
             "Missing value for --image",

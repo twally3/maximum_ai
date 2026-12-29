@@ -2,7 +2,7 @@
 mod options;
 pub mod releases;
 pub use native::{Result, runtime::Backend};
-pub use options::{Attention, LoadOptions, Precision, Request, Reuse};
+pub use options::{Attention, LoadOptions, Precision, Request, Reuse, Sdpa};
 
 #[cfg(qwen_metal)]
 mod dit;

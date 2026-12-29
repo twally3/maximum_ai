@@ -28,7 +28,7 @@ All model CLIs accept `--backend`. YuE2 and SheetSage2 also accept `--attention`
 | `--attention cpu` | Run attention on the CPU. Other operations can use Metal. |
 | `--attention tiled` | Select tiled Metal attention for eligible operations. |
 
-[Qwen Image](../qwen_image/README.md) is Metal-only. It checks MPS support and creates a private command queue on Apple silicon before loading the pipeline. Its `--attention full|merge` controls target query merging independently of the shared attention settings. Its Diffusers components use `Weights::open_files` through `Snapshot::open_component`.
+[Qwen Image](../qwen_image/README.md) is Metal-only. It checks MPS support and creates a private command queue on Apple silicon before loading the pipeline. Its `--attention full|merge` controls target query merging independently of the shared attention settings. For full target queries, `--sdpa mpsgraph|metal` selects the implementation for the session. Its Diffusers components use `Weights::open_files` through `Snapshot::open_component`.
 
 An explicit Metal request needs the `metal` feature and a compatible device. Tiled Metal attention conflicts with `--backend cpu`.
 
