@@ -7,6 +7,7 @@ Run AI models locally on macOS with Rust. The workspace uses the Rust standard l
 | [YuE2](yue2/README.md) | Generate a song, edit a score, [cover a recording](yue2/README.md#cover-a-recording) or decode saved latents. |
 | [SheetSage2](sheetsage2/README.md) | Transcribe audio to ABC, MIDI and timed annotations. |
 | [Qwen3-TTS](qwen3_tts/README.md) | Generate or stream speech, clone a voice and encode or decode speech tokens. |
+| [Qwen Image 2.1](qwen_image/README.md) | Generate RGBA PNGs and edit up to ten ordered references with base or Turbo. |
 | [Nemotron 3.5 ASR](nemotron/README.md) | Transcribe speech from WAV files or a live microphone with streaming partial results. |
 | [Parakeet](parakeet/README.md) | Transcribe speech to text with word timestamps. |
 | [checkpoints](checkpoints/README.md) | Download, cache and verify Hugging Face checkpoints. |
@@ -14,7 +15,7 @@ Run AI models locally on macOS with Rust. The workspace uses the Rust standard l
 
 ## Build and run
 
-Use macOS 12 or later for the full default workspace on Intel or Apple silicon. YuE2 and SheetSage2 target macOS 11 or later. Install Rust with support for the 2024 edition and Apple's Command Line Tools.
+Qwen Image inference requires Apple silicon and macOS 15 or later. The other models run on Intel or Apple silicon with macOS 12 or later. YuE2 and SheetSage2 target macOS 11 or later. Install Rust with support for the 2024 edition and Apple's Command Line Tools.
 Run all commands from the workspace root.
 
 ```sh
@@ -22,6 +23,7 @@ cargo build --workspace --release --locked
 cargo run --release -p yue2 -- --help
 cargo run --release -p sheetsage2 -- --help
 cargo run --release -p qwen3_tts -- --help
+cargo run --release -p qwen_image -- --help
 cargo run --release -p parakeet -- --help
 cargo run --release -p nemotron -- --help
 ```
@@ -45,6 +47,15 @@ cargo run --release -p qwen3_tts -- custom-voice --speaker Ryan --text "Welcome 
 
 Listen to `outputs/speech/audio.wav`. See [Qwen3-TTS](qwen3_tts/README.md) for voice design, cloning, playback and codec examples.
 
+### Generate an image
+
+```sh
+cargo run --release --locked -p qwen_image -- --model turbo --size 512x512 --seed 42 \
+  --prompt "A red ceramic teapot on a wooden table, soft window light, photograph." --output outputs/teapot.png
+```
+
+Each checkpoint takes about 30 GiB. Set a size explicitly for a quick first run. [Qwen Image](qwen_image/README.md) defaults to 2048 × 2048 without references.
+
 ### Transcribe speech
 
 Use a 16 kHz mono WAV (PCM16 or float32). To transcribe the speech generated above, convert it first.
@@ -66,7 +77,7 @@ cargo run --release -p nemotron -- --list-devices
 
 ## Build features
 
-The model projects enable `metal` by default. They use Metal on supported devices and Accelerate for CPU operations. To use the CPU for one run, pass `--backend cpu` after `--`. To exclude Metal at build time, use `--no-default-features`. Both builds require macOS.
+The model projects enable `metal` by default. They use Metal on supported devices and Accelerate for CPU operations. Qwen Image requires Metal for inference. For the other models, to use the CPU for one run, pass `--backend cpu` after `--`. To exclude Metal at build time, use `--no-default-features`. Both builds require macOS.
 
 YuE2 also enables `covers` by default for direct transcription with SheetSage2. See the [YuE2 build combinations](yue2/README.md#build-features) and [shared runtime settings](native/README.md#runtime-settings).
 
@@ -78,7 +89,7 @@ Run the standard tests without model weights or network access.
 cargo test --offline --locked --workspace --all-targets
 ```
 
-The full suite also exercises Metal, Core Audio and inference. It needs the four [music checkpoints](BASELINE.md#reproduce), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the [Nemotron GGUF](nemotron/README.md#checkpoint), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
+The full suite also exercises Metal, Core Audio and inference. It needs the four [music checkpoints](BASELINE.md#reproduce), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the two [Qwen Image pipelines](qwen_image/README.md#checkpoints-and-runtime), the [Nemotron GGUF](nemotron/README.md#checkpoint), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The Qwen Image benchmarks include slow 2K workloads. To skip those, append `--skip benchmark_dit_block --skip benchmark_attention_2k --skip full_resolution`. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
 
 ```sh
 cargo test --offline --locked --release --workspace --all-targets -- --include-ignored --test-threads=1

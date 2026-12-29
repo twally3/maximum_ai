@@ -34,6 +34,26 @@ fn configuration(
     if spec.gguf().is_some() {
         return Ok(Value::Null);
     }
+    if spec.pipeline() {
+        if !pinned {
+            return Err(invalid("Pipeline checkpoints require release pins"));
+        }
+        let index = digest(
+            &directory.join("model_index.json"),
+            Some(pins["model_index.json"]),
+        )?;
+        for &(name, hash) in spec.files {
+            let mut path = directory.to_owned();
+            for part in name.split('/') {
+                path.push(part);
+                reject_link(&path)?;
+            }
+            if !name.ends_with(".safetensors") && name != "model_index.json" {
+                digest(&path, Some(hash))?;
+            }
+        }
+        return Ok(index.into());
+    }
     let config = directory.join("config.json");
     let config_sha = digest(
         &config,
@@ -74,7 +94,7 @@ pub(crate) fn snapshot(
     let names = selection.weight_files(directory)?;
     let manifest = directory.join(MANIFEST);
     reject_link(&manifest)?;
-    let entries = if manifest.exists() {
+    let entries = if !spec.pipeline() && manifest.exists() {
         let value = json::read(manifest)?;
         // Hub exports use both a single file record and a map of shard records.
         let entries = if let Some(files) = value.optional("files") {

@@ -85,3 +85,15 @@ come from the Parakeet port described above.
 
 NVIDIA distributes the [Nemotron 3.5 ASR Streaming 0.6B weights](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/tree/ea30d66debe3740a08b573244286791d423d6b3e)
 separately under the NVIDIA Open Model License (OpenMDW 1.1).
+
+## Qwen Image 2.1
+
+The [Qwen Image crate](qwen_image/README.md) incorporates the Rust implementation
+from `qwen_image_2_1_rs` revision `3e2b36aedf0ccdb24559b6e2abe80a3b5c227424`.
+See the retained [Apache 2.0 license](qwen_image/LICENSE-APACHE) and
+[notice](qwen_image/NOTICE) for Diffusers, Transformers, the Qwen teams and
+the SigmaTaylorSeer reference.
+
+The weights are distributed separately under the Qwen Research License Agreement.
+See the pinned [base license](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/d26bb61231c349cf6b7896fa83353113880e1ba3/LICENSE)
+and [Turbo license](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/fc13ba1986fcb905854dc8de2f52eee395f49b5b/LICENSE).

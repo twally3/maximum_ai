@@ -11,6 +11,7 @@ Run the model CLI from the workspace root. A first run downloads model data and 
 | [YuE2](../yue2/README.md) | YuE2-3B and YuE2-Vae | [Transformer and decoder](../yue2/src/releases.rs) |
 | [SheetSage2](../sheetsage2/README.md) | SheetSage2 and MERT-v2-FullSong | [Adapter and parent](../sheetsage2/src/releases.rs) |
 | [Qwen3-TTS](../qwen3_tts/README.md) | Base, CustomVoice, VoiceDesign and Tokenizer-12Hz | [Speech models and tokenizer](../qwen3_tts/src/releases.rs) |
+| [Qwen Image 2.1](../qwen_image/README.md) | Turbo (default) or base Diffusers pipeline | [Component releases](../qwen_image/src/releases.rs) |
 | [Nemotron](../nemotron/README.md) | 3.5 ASR Streaming 0.6B Q8_0 GGUF | [Speech recognizer](../nemotron/src/releases.rs) |
 | [Parakeet](../parakeet/README.md) | TDT 0.6B v3 Q8_0 GGUF | [Speech recognizer](../parakeet/src/releases.rs) |
 
@@ -31,6 +32,7 @@ Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag a
 | CLI | Checkpoint | Source option | Revision option |
 | --- | --- | --- | --- |
 | Nemotron and Parakeet | Speech recognizer | `--model` | `--revision` |
+| Qwen Image 2.1 | Pipeline | `--model` | `--revision` (pinned commit only) |
 | Qwen3-TTS | Speech model | `--model` | `--revision` |
 | Qwen3-TTS | Speech tokenizer | `--tokenizer` | `--tokenizer-revision` |
 | YuE2 | Transformer | `--model` | `--revision` |
@@ -42,7 +44,12 @@ Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag a
 
 Specify an `owner/model` ID or a directory under the workspace's `models/`. Default IDs select pinned commits. Other IDs default to `main`. Named revisions reuse the commit saved under `refs/`. Specify a commit to select another version. For local directories, an explicit revision must match `revision.txt`.
 
+Qwen Image accepts `turbo`, `base`, the pinned Hub IDs or an exact local copy under `models/`. Its two releases have different component layouts. Each requires the exact files and digests of one pinned revision.
+
 ## Verify files
+
+A Diffusers `Spec` lists `model_index.json`, nested component configurations, the tokenizer and every safetensors file. The resolver rejects symlinked path components and checks every pin even when a local export lacks `revision.txt`. The snapshot records the model index digest in `config_sha256`. Use `Snapshot::open_component("transformer")` to map just the verified shards. Local manifests, extra tensors in other files and shard indexes cannot change that list.
+
 
 A release that lists a single `.gguf` file stores the configuration and vocabulary inside that file. The resolver selects only that weight file, even when the Hub also offers safetensors or a shard index. The snapshot records its size and digest under `files` and sets `config_sha256` to null.
 

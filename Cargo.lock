@@ -38,6 +38,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qwen_image"
+version = "0.1.0"
+dependencies = [
+ "checkpoints",
+ "native",
+]
+
+[[package]]
 name = "sheetsage2"
 version = "0.1.0"
 dependencies = [

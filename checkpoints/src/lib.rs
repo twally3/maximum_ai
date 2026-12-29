@@ -21,6 +21,14 @@ pub struct Spec {
 }
 
 impl Spec {
+    // Diffusers pipelines list every component shard explicitly. Never discover
+    // additional files via directory scans or unverified component indexes.
+    fn pipeline(&self) -> bool {
+        self.files
+            .iter()
+            .any(|(name, _)| *name == "model_index.json")
+    }
+
     fn selection(&self) -> Selection<'_> {
         Selection {
             spec: self,
@@ -50,6 +58,14 @@ impl Selection<'_> {
     fn weight_files(&self, directory: &Path) -> Result<Vec<String>> {
         if let Some(name) = self.gguf {
             Ok(vec![name.to_owned()])
+        } else if self.spec.pipeline() {
+            Ok(self
+                .spec
+                .files
+                .iter()
+                .filter(|(name, _)| name.ends_with(".safetensors"))
+                .map(|(name, _)| (*name).to_owned())
+                .collect())
         } else {
             native::checkpoint::weight_files(directory)
         }
@@ -63,6 +79,21 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Open only the verified safetensors belonging to one pipeline component.
+    pub fn open_component(&self, name: &str) -> Result<native::checkpoint::Weights> {
+        if !component(name) {
+            return Err(invalid("Invalid component name"));
+        }
+        let prefix = format!("{name}/");
+        let files = self
+            .identity
+            .get("files")?
+            .object()?
+            .keys()
+            .filter_map(|file| file.strip_prefix(&prefix));
+        native::checkpoint::Weights::open_files(&self.directory.join(name), files)
+    }
+
     pub fn path(&self) -> &Path {
         &self.directory
     }
@@ -170,8 +201,18 @@ impl Cache {
         revision: Option<&str>,
     ) -> Result<Snapshot> {
         let spec = selection.spec;
-        if spec.files.iter().any(|(name, _)| !component(name)) {
+        let pipeline = spec.pipeline();
+        if spec.files.iter().any(|(name, _)| {
+            if pipeline {
+                !name.split('/').all(component)
+            } else {
+                !component(name)
+            }
+        }) {
             return Err(invalid("Invalid release filename"));
+        }
+        if pipeline && revision.is_some_and(|rev| rev != spec.revision) {
+            return Err(invalid("A pipeline requires its pinned revision"));
         }
         if let Some(local) = self.local_path(model)? {
             let directory = local.canonicalize().map_err(|e| {
@@ -188,6 +229,9 @@ impl Cache {
                 ));
             }
             let saved = read_marker(&directory.join("revision.txt"))?;
+            if pipeline && saved.as_deref().is_some_and(|rev| rev != spec.revision) {
+                return Err(invalid("Wrong pipeline revision"));
+            }
             if let Some(rev) = revision
                 && saved.as_deref() != Some(rev)
             {
@@ -205,12 +249,17 @@ impl Cache {
             return verify::snapshot(
                 selection,
                 &directory,
-                saved.as_deref() == Some(spec.revision),
+                pipeline || saved.as_deref() == Some(spec.revision),
             );
         }
         let id = model
             .to_str()
             .ok_or_else(|| invalid("Model identifier must be UTF-8"))?;
+        if pipeline && id != spec.id {
+            return Err(invalid(
+                "Expected a pinned pipeline ID or local directory under models/",
+            ));
+        }
         let revision = revision.unwrap_or(if id == spec.id { spec.revision } else { "main" });
         hub::resolve(self, selection, id, revision)
     }

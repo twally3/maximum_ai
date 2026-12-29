@@ -51,6 +51,11 @@ fn sharded_weights_share_mappings_and_decode_all_dtypes() -> Result<()> {
 
     assert_eq!(a.get(0), 1.25);
     assert_eq!(b.values(), [1., -2.]);
+    let mut row = [0; 2];
+    b.read_bytes_at(2, &mut row)?;
+    assert_eq!(row, [0, 0xc0]);
+    assert!(b.read_bytes_at(3, &mut row).is_err());
+    assert!(b.read_bytes_at(usize::MAX, &mut row).is_err());
     let mut range = [0.; 2];
     c.copy_range(1, 3, &mut range);
     assert_eq!(range, [-1., 2f32.powi(-24)]);
@@ -108,5 +113,25 @@ fn fp32_slice_requires_an_aligned_fp32_mapping() -> Result<()> {
     let c = weights.tensor("c")?;
     assert_eq!(c.as_f32_slice(), None);
     assert_eq!(c.values(), [2.0]);
+    Ok(())
+}
+
+#[test]
+fn explicit_shards_ignore_unverified_indexes_and_extra_files() -> Result<()> {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("model.safetensors.index.json"), "bad")?;
+    fs::write(dir.0.join("other.safetensors"), "bad")?;
+    for (name, value) in [("a", 1f32), ("b", 2f32)] {
+        write_shard(
+            &dir.0.join(format!("{name}.safetensors")),
+            &format!(r#"{{"{name}":{{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}}}"#),
+            &value.to_le_bytes(),
+        )?;
+    }
+    let weights = Weights::open_files(&dir.0, ["a.safetensors", "b.safetensors"])?;
+    assert_eq!(weights.tensor("b")?.get(0), 2.);
+    assert!(Weights::open_files(&dir.0, []).is_err());
+    assert!(Weights::open_files(&dir.0, ["a.safetensors", "a.safetensors"]).is_err());
+    assert!(Weights::open_files(&dir.0, ["../a.safetensors"]).is_err());
     Ok(())
 }

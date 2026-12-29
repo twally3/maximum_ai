@@ -1,0 +1,19 @@
+[package]
+name = "qwen_image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Qwen Image 2.1 and Turbo generation and editing on Apple silicon"
+
+[features]
+default = ["metal"]
+metal = ["native/metal"]
+
+[dependencies]
+checkpoints.workspace = true
+native.workspace = true
+
+[[example]]
+name = "quality"
+required-features = ["metal"]

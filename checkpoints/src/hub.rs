@@ -209,7 +209,7 @@ fn download(
             }
         }
         reject_link(&stage.join(INDEX))?;
-        if remote.contains_key(INDEX) {
+        if !spec.pipeline() && remote.contains_key(INDEX) {
             fetch(INDEX)?;
         }
     }
@@ -240,8 +240,9 @@ fn download(
     }
     // A GGUF pin or its Hub LFS record is sufficient. A repository-wide
     // manifest may refer to a different format entirely.
-    let use_manifest =
-        remote.contains_key(MANIFEST) && (selection.gguf.is_none() || (!pinned && lfs.is_empty()));
+    let use_manifest = !spec.pipeline()
+        && remote.contains_key(MANIFEST)
+        && (selection.gguf.is_none() || (!pinned && lfs.is_empty()));
     if use_manifest {
         fetch(MANIFEST)?;
     } else if !pinned && !lfs.is_empty() {
@@ -297,6 +298,52 @@ mod tests {
         assert!(!stage.join("unrelated.safetensors").exists());
         fs::write(stage.join("model.safetensors"), "bad")?;
         assert!(load().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_download_uses_pins_instead_of_untrusted_shard_indexes() -> Result<()> {
+        let (_temp, cache, path) = fixture()?;
+        let spec = Spec {
+            files: &[
+                ("model_index.json", ABC),
+                ("encoder/config.json", ABC),
+                ("encoder/a.safetensors", ABC),
+                ("encoder/b.safetensors", ABC),
+            ],
+            ..SPEC
+        };
+        fs::create_dir(path.join("encoder"))?;
+        for &(name, _) in spec.files {
+            fs::write(path.join(name), "abc")?;
+        }
+        let metadata = json::parse(&format!(
+            r#"{{"siblings":[
+                {{"rfilename":"model_index.json","size":3}},
+                {{"rfilename":"encoder/config.json","size":3}},
+                {{"rfilename":"encoder/a.safetensors","size":3,"lfs":{{"size":3,"sha256":"{ABC}"}}}},
+                {{"rfilename":"encoder/b.safetensors","size":3}},
+                {{"rfilename":"model.safetensors.index.json"}},
+                {{"rfilename":"encoder/model.safetensors.index.json"}},
+                {{"rfilename":"weights_manifest.json"}},
+                {{"rfilename":"encoder/extra.safetensors"}},
+                {{"rfilename":"pipeline.py"}}
+            ]}}"#
+        ))?;
+        let snapshot = download(spec.selection(), spec.id, REV, &metadata, &path, true)?;
+        snapshot.require_weight("encoder/a.safetensors", ABC)?;
+        cache
+            .resolve(&spec, Path::new(spec.id), None)?
+            .require_weight("encoder/b.safetensors", ABC)?;
+        assert!(!path.join(INDEX).exists() && !path.join(MANIFEST).exists());
+        let invalid = Spec {
+            files: &[
+                ("model_index.json", ABC),
+                ("encoder/../foo.safetensors", ABC),
+            ],
+            ..spec
+        };
+        assert!(cache.resolve(&invalid, Path::new(spec.id), None).is_err());
         Ok(())
     }
 

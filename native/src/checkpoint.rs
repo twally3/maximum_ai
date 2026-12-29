@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     ffi::c_void,
     fs::File,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::FileExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -28,6 +28,7 @@ pub fn resource_id() -> usize {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 struct Mapping {
+    file: File,
     ptr: *mut c_void,
     len: usize,
     id: usize,
@@ -47,6 +48,7 @@ impl Mapping {
             return Err(std::io::Error::last_os_error().into());
         }
         Ok(Self {
+            file: f,
             ptr,
             len,
             id: resource_id(),
@@ -87,6 +89,18 @@ impl Weight {
     }
     pub fn raw_bytes(&self) -> &[u8] {
         &self.map.bytes()[self.offset..self.offset + self.len() * self.dtype.width()]
+    }
+    /// Stream bytes from the mapped file directly into a caller-owned buffer.
+    /// Large Metal uploads avoid faulting a second copy through the mapping.
+    pub fn read_bytes_at(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        let bytes = self.len() * self.dtype.width();
+        if offset > bytes || dst.len() > bytes - offset {
+            return Err(invalid("Read outside checkpoint tensor"));
+        }
+        self.map
+            .file
+            .read_exact_at(dst, (self.offset + offset) as u64)?;
+        Ok(())
     }
     /// Borrow aligned FP32 weights without copying the mapped tensor.
     pub fn as_f32_slice(&self) -> Option<&[f32]> {
@@ -174,6 +188,10 @@ pub struct Weights {
     tensors: BTreeMap<String, Weight>,
     pub directory: PathBuf,
 }
+fn shard_filename(file: &str) -> bool {
+    file.ends_with(".safetensors") && Path::new(file).file_name() == Some(file.as_ref())
+}
+
 /// The exact files the loader maps, shared with checkpoint verification.
 pub fn weight_files(path: &Path) -> Result<Vec<String>> {
     let index = path.join("model.safetensors.index.json");
@@ -189,11 +207,7 @@ pub fn weight_files(path: &Path) -> Result<Vec<String>> {
     } else {
         vec!["model.safetensors".into()]
     };
-    if files.is_empty()
-        || files.iter().any(|file| {
-            !file.ends_with(".safetensors") || Path::new(file).file_name() != Some(file.as_ref())
-        })
-    {
+    if files.is_empty() || files.iter().any(|file| !shard_filename(file)) {
         return Err(invalid("Invalid or empty safetensors shard list"));
     }
     Ok(files)
@@ -202,8 +216,21 @@ pub fn weight_files(path: &Path) -> Result<Vec<String>> {
 impl Weights {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        let files = weight_files(path)?;
+        Self::open_files(path, files.iter().map(String::as_str))
+    }
+
+    /// Map an explicit verified shard list without consulting a directory index.
+    pub fn open_files<'a>(path: &Path, files: impl IntoIterator<Item = &'a str>) -> Result<Self> {
         let mut tensors = BTreeMap::new();
-        for file in weight_files(path)? {
+        let mut files = files.into_iter().peekable();
+        if files.peek().is_none() {
+            return Err(invalid("Empty safetensors shard list"));
+        }
+        for file in files {
+            if !shard_filename(file) {
+                return Err(invalid("Invalid safetensors shard filename"));
+            }
             let map = Arc::new(Mapping::open(&path.join(file))?);
             let bytes = map.bytes();
             let header = usize::try_from(u64::from_le_bytes(bytes[..8].try_into()?))?;

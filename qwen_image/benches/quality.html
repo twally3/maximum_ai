@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Qwen Image 2.1 · Quality comparison</title>
+<style>
+:root{color-scheme:light;--ink:#192a2a;--green:#00695b;--line:#dbe1dd;--faint:#627170}
+*{box-sizing:border-box}
+body{margin:0;background:#f7f8f6;color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+main{margin:auto;max-width:1190px;padding:28px 26px 55px}
+header,.tools,.switches,figcaption,.bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1{font-size:clamp(23px,3vw,33px);letter-spacing:-.035em;margin:0;font-weight:660}
+h2{font-size:17px;margin:24px 0 10px}
+.kicker{font-size:11px;font-weight:730;letter-spacing:.14em;text-transform:uppercase;color:var(--green);margin-bottom:4px}
+button,select{border:1px solid #cdd6d3;background:white;color:var(--ink);font:inherit;padding:8px 13px;border-radius:8px;cursor:pointer;font-weight:530}
+button:hover,select:hover{border-color:var(--green)}
+button[aria-pressed="true"]{background:var(--ink);color:white;border-color:var(--ink)}
+.tools{margin:19px 0 14px}
+.switches{justify-content:flex-start;gap:6px}
+small,.fine,p{color:var(--faint);font-size:13px}
+.fine{margin:3px 0 0}
+.bar{background:white;border:1px solid var(--line);padding:12px 18px;margin:10px 0 16px;border-radius:12px;font-variant-numeric:tabular-nums}
+.bar b{font-weight:620;font-size:19px;letter-spacing:-.02em;display:block}
+.bar div{padding-right:9px}
+#change{color:var(--green)}
+figure{margin:0;position:relative;min-width:0}
+figcaption{padding:0 2px 8px;font-size:14px;font-weight:620}
+a{color:var(--green);font-weight:520;font-size:13px;text-decoration:underline;text-underline-offset:3px}
+#images{display:grid;grid-template-columns:1fr 1fr;gap:15px}
+.frame{position:relative;background:#e8ece9;border-radius:10px;overflow:hidden}
+img{width:100%;height:auto;display:block}
+#images img{transform:scale(var(--zoom,1));transform-origin:var(--origin,50% 50%)}
+#images.zoomed .frame{cursor:crosshair;touch-action:none}
+select#zoom{max-width:130px}
+#compare{margin:auto;max-width:100%}
+#compare .frame{cursor:ew-resize;touch-action:pan-y}
+#overlay{position:absolute;inset:0;clip-path:inset(0 0 0 50%)}
+#divider{position:absolute;background:white;box-shadow:0 0 4px #0008;top:0;bottom:0;left:50%;width:2px}
+#divider:after{content:"↔";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:34px;line-height:34px;background:white;text-align:center;font-size:19px;border-radius:20px;box-shadow:0 1px 6px #0004}
+input{width:100%;accent-color:var(--green)}
+.table{overflow:auto;background:white;border:1px solid var(--line);border-radius:10px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}
+td,th{padding:11px 14px;text-align:right;font-size:14px}
+th{font-weight:550;color:var(--faint);font-size:12px}
+td{border-top:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}
+tr.active{background:#e5f3ed}
+p{max-width:95ch}
+[hidden]{display:none!important}
+@media(max-width:700px){main{padding:20px 14px}#images{grid-template-columns:1fr}.bar>div{width:46%}button,select{font-size:14px}td,th{padding:9px}.tools{gap:14px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><div class="kicker">Qwen Image 2.1 &nbsp; / &nbsp; Metal</div>
+<h1>Speed and image quality</h1></div>
+<select id="scene" aria-label="Image and model"></select></header>
+<div class="fine" id="context"></div>
+<div class="tools"><div id="modes" class="switches"></div>
+<div class="switches">
+<select id="zoom" aria-label="Synchronized zoom"><option value="1">Fit images</option><option value="2">2× zoom</option><option value="4">4× zoom</option></select>
+<button id="side" aria-pressed="true">Side by side</button>
+<button id="wipe" aria-pressed="false">Drag to compare</button>
+</div></div>
+<div class="bar" aria-live="polite">
+<div><small>Elapsed time</small><b id="elapsed"></b></div>
+<div><small>Time vs BF16</small><b id="change"></b></div>
+<div><small>Metal allocation</small><b id="memory"></b></div>
+<div><small>Luma SSIM</small><b id="sim"></b></div>
+<div><small>RGB difference / 255</small><b id="error"></b></div>
+</div>
+<div id="images">
+<figure><figcaption>BF16 reference <a id="saveA">Original PNG</a></figcaption>
+<div class="frame"><img id="a" alt="Full precision reference"></div></figure>
+<figure><figcaption><span id="chosen"></span> <a id="saveB">Original PNG</a></figcaption>
+<div class="frame"><img id="b" alt="Selected mode"></div></figure>
+</div>
+<figure id="compare" hidden>
+<figcaption><span>BF16 reference</span><span id="right"></span></figcaption>
+<div class="frame" id="drag"><img id="under" draggable="false" alt="BF16 on the left">
+<img id="overlay" draggable="false" alt="Selected mode on the right"><div id="divider"></div></div>
+<input type="range" id="split" min="0" max="100" value="50" aria-label="Comparison divider">
+</figure>
+<h2>All modes for this scene</h2>
+<div class="table"><table><thead><tr><th>Mode</th><th>Evaluations</th><th>Time</th><th>vs BF16</th><th>Metal GB</th><th>SSIM ↑</th><th>RGB MAE ↓</th><th>Alpha MAE ↓</th></tr></thead>
+<tbody id="table"></tbody></table></div>
+<p id="method"></p>
+<p>Evaluations count full denoiser calls. All modes use the same source checkpoint for the selected scene. Light and balanced reuse selected predictions at BF16 precision. SigmaTaylorSeer estimates velocities from the last two full predictions when available. Merged queries share one attention result between two similar neighbours per 2 × 2 tile and head. Q8 and Q4 compress diffusion weights and compute all predictions. In the edit, every mode receives the same original red teapot image.</p>
+<p>SSIM compares local brightness structure in 8 × 8 windows. A value of 1 means matching luminance. Mean absolute error (MAE) measures average channel change on a 0–255 scale, with RGB premultiplied by alpha. These metrics measure similarity to the reference. A change in composition can lower the score even if both images look good.</p>
+</main>
+<script>
+const results=[/* RESULTS */];
+const titles={'turbo-teapot':'Turbo · Red teapot','base-teapot':'Base · Red teapot','turbo-lake':'Turbo · Alpine lake','turbo-edit':'Turbo · Colour edit','turbo-wide':'Turbo · Alpine lake at 2K'};
+const names={bf16:'BF16',light:'Light cache',balanced:'Balanced cache',taylor:'SigmaTaylorSeer',merge:'Merged queries','taylor-merge':'Taylor + merge',q8:'Q8',q4:'Q4'};
+const el=id=>document.getElementById(id);
+let mode='taylor';
+for(const [job,title] of Object.entries(titles)){
+ if(results.some(r=>r.job===job))el('scene').add(new Option(title,job));
+}
+if(titles[location.hash.slice(1)] && results.some(r=>r.job===location.hash.slice(1)))el('scene').value=location.hash.slice(1);
+function refresh(){
+ const scene=el('scene').value;
+ const rows=results.filter(r=>r.job===scene);
+ const a=rows[0], b=rows.find(r=>r.mode===mode)||rows[1]||a;
+ mode=b.mode;
+ const wide=scene==='turbo-wide';
+ const timing=r=>r.time.toFixed(2)+' s';
+ const delta=r=>{const n=(r.time/a.time-1)*100;return (n>0?'+':'')+n.toFixed(1)+'%'};
+ const memory=r=>r.gb?r.gb.toFixed(2):'—';
+ el('context').textContent=[a.w+' × '+a.h,'Seed '+(scene==='turbo-lake'?123:42),scene.startsWith('base')?'40 steps':'8 steps',wide?'Whole process':'Warm session'].join('   ·   ');
+ el('modes').replaceChildren();
+ for(const r of rows.slice(1)){
+   const btn=document.createElement('button');
+   btn.textContent=names[r.mode];
+   btn.setAttribute('aria-pressed',String(b===r));
+   btn.onclick=()=>{mode=r.mode;refresh()};
+   el('modes').append(btn);
+ }
+ el('elapsed').textContent=timing(b);
+ el('change').textContent=delta(b);
+ el('change').style.color=b.time>a.time?'#ad4925':'#00695b';
+ el('memory').textContent=b.gb?memory(b)+' GB':'—';
+ el('sim').textContent=b.ssim.toFixed(4);
+ el('error').textContent=b.rgb.toFixed(2);
+ el('chosen').textContent=el('right').textContent=names[b.mode];
+ for(const [img,other,link,r] of [['a','under','saveA',a],['b','overlay','saveB',b]]){
+   el(img).src=el(other).src=el(link).href=r.src;
+   el(link).download=scene+'-'+r.mode+'.png';
+ }
+ el('compare').style.width=Math.min(a.w,1140)+'px';
+ el('table').replaceChildren();
+ for(const r of rows){
+   const tr=el('table').insertRow(); if(r===b)tr.className='active';
+   for(const x of [names[r.mode],r.calls,timing(r),r===a?'—':delta(r),memory(r),r.ssim.toFixed(4),r.rgb.toFixed(2),r.alpha.toFixed(4)]) tr.insertCell().textContent=x;
+ }
+ el('method').textContent=wide?'Wall time includes loading the model and writing the PNG. The runs were measured separately.':'Each time is one request after a warm-up, including PNG writing. Metal allocation is sampled just before denoising and includes the resident text encoder. Peak usage can be higher.';
+}
+function view(wipe){
+ el('zoom').hidden=wipe;
+ el('images').hidden=wipe;
+ el('compare').hidden=!wipe;
+ el('side').setAttribute('aria-pressed',String(!wipe));
+ el('wipe').setAttribute('aria-pressed',String(wipe));
+}
+el('side').onclick=()=>view(false);el('wipe').onclick=()=>view(true);
+el('scene').onchange=()=>{location.hash=el('scene').value;refresh()};
+window.onhashchange=()=>{
+ const job=location.hash.slice(1);
+ if(results.some(r=>r.job===job)){el('scene').value=job;refresh()}
+};
+el('zoom').onchange=()=>{
+ el('images').style.setProperty('--zoom',el('zoom').value);
+ el('images').classList.toggle('zoomed',el('zoom').value!=='1');
+};
+for(const frame of document.querySelectorAll('#images .frame')){
+ frame.onpointermove=frame.onpointerdown=e=>{
+   const r=frame.getBoundingClientRect();
+   el('images').style.setProperty('--origin',((e.clientX-r.left)/r.width*100)+'% '+((e.clientY-r.top)/r.height*100)+'%');
+ };
+}
+function slide(){const p=el('split').value+'%';el('overlay').style.clipPath='inset(0 0 0 '+p+')';el('divider').style.left=p}
+el('split').oninput=slide;
+function drag(e){const r=el('drag').getBoundingClientRect();el('split').value=(e.clientX-r.left)*100/r.width;slide()}
+el('drag').onpointerdown=e=>{el('drag').setPointerCapture(e.pointerId);drag(e)};
+el('drag').onpointermove=e=>{if(el('drag').hasPointerCapture(e.pointerId))drag(e)};
+refresh();
+</script>
+</body></html>

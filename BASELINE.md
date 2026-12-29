@@ -472,3 +472,55 @@ the fixture (24 words, 86 tokens so far). On that stream, 1,000 calls
 to `feed(&[])` requested 30,000 allocations totaling 3,734,000 bytes.
 The same calls to `feed_text(&[])` requested zero. Empty feeds exclude
 audio processing and model inference from this comparison.
+
+## Qwen Image 2.1 migration
+
+Source `qwen_image_2_1_rs` at `3e2b36aedf0ccdb24559b6e2abe80a3b5c227424`,
+M3 Max with 48 GiB unified memory, release builds, Metal, BF16, seed 42 unless
+specified. Both binaries used the same [pinned pipelines](qwen_image/src/releases.rs).
+Each row is one observation in seconds from the CLI's `Run` timer. The timer
+includes lazy weight uploads, prompt encoding, all Euler updates and decoding.
+It excludes verification, tokenizer setup and PNG encoding. Cache warmth and
+graph compilation vary between processes.
+
+| Workload | Standalone | Workspace |
+| --- | ---: | ---: |
+| Base, 384 × 256, four steps | 10.166 | 7.180 |
+| Turbo, 512 × 512, first request | 17.376 | 17.204 |
+| Turbo, one reference, 256 × 256 | 4.401 | 3.704 |
+| Turbo, two references, 320 × 256, Taylor and merged queries | 3.415 | 2.786 |
+| Turbo, 512 × 512, repeated first request | 11.268 | 10.117 |
+
+All five RGBA PNGs matched the source byte for byte. In both sessions the
+invalid line produced a failure response and subsequent edits succeeded.
+The repeated request reproduced the first PNG. Independent checks include
+the [GPU reference tests](qwen_image/src/gpu.rs) and [PNG and session checks](qwen_image/src/session.rs).
+The four-step base job is a pipeline check. Use the full schedule to assess image quality.
+
+Verification took 14.24 s for base and 13.93 s for Turbo on the workspace
+runs. Total elapsed time including process startup and teardown was 10.99 s
+and 22.00 s for standalone and workspace base, respectively. The Turbo
+sessions took 37.19 s and 48.33 s. Both pipelines stream weight payloads
+into Metal buffers. An earlier workspace build that copied the mapped pages
+took 42.78 s for the base inference alone.
+
+Run from the workspace root after caching both models. Use a fresh directory
+for each binary. To compare with the standalone CLI, substitute its executable
+and the local snapshot directories for the two model aliases and omit the
+`--local-files-only` flags.
+
+```sh
+cargo build --release --locked --offline -p qwen_image
+out=outputs/qwen_image/baseline
+mkdir -p "$out"
+target/release/qwen_image --model base --local-files-only --size 384x256 --steps 4 \
+  --prompt "A mountain lake at sunrise" --output "$out/base.png"
+target/release/qwen_image --model turbo --local-files-only --session <<JOBS
+{"prompt":"A red ceramic teapot on a wooden table, soft window light, photograph.","size":"512x512","output":"$out/first.png"}
+bad
+{"prompt":"Change the red ceramic teapot to bright blue. Keep everything else unchanged.","images":["$out/first.png"],"resolution":256,"output":"$out/edit.png"}
+{"prompt":"Two teapots side by side on a table.","images":["$out/first.png","$out/edit.png"],"resolution":256,"size":"320x256","cache":"taylor","attention":"merge","seed":123,"output":"$out/pair.png"}
+{"prompt":"A red ceramic teapot on a wooden table, soft window light, photograph.","size":"512x512","output":"$out/last.png"}
+JOBS
+cmp "$out/first.png" "$out/last.png"
+```

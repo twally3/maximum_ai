@@ -261,3 +261,51 @@ fn local_gguf_selection_uses_only_the_matching_manifest_entry() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn pipeline_verifies_every_component_and_ignores_unlisted_shards() -> Result<()> {
+    let (_temp, cache, path) = fixture()?;
+    let spec = Spec {
+        files: &[
+            ("model_index.json", ABC),
+            ("processor/tokenizer.json", ABC),
+            ("encoder/one.safetensors", ABC),
+            ("encoder/two.safetensors", ABC),
+        ],
+        ..SPEC
+    };
+    for &(name, _) in spec.files {
+        let file = path.join(name);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, "abc")?;
+    }
+    fs::write(path.join("encoder/extra.safetensors"), "bad")?;
+    let resolve = || cache.resolve(&spec, Path::new(spec.id), None);
+    let snapshot = resolve()?;
+    snapshot.require_weight("encoder/two.safetensors", ABC)?;
+    assert_eq!(snapshot.identity().get("files")?.object()?.len(), 2);
+    assert!(snapshot.open_component("../encoder").is_err());
+    assert!(
+        cache
+            .resolve(&spec, Path::new(spec.id), Some("main"))
+            .is_err()
+    );
+    assert!(cache.resolve(&spec, Path::new("test/other"), None).is_err());
+    for &(name, _) in spec.files {
+        fs::write(path.join(name), "bad")?;
+        assert!(resolve().is_err(), "{name}");
+        fs::write(path.join(name), "abc")?;
+    }
+    let local = cache.root.join("export");
+    fs::rename(&path, &local)?;
+    fs::remove_file(local.join("revision.txt"))?;
+    let export = || cache.resolve(&spec, &local, None);
+    export()?;
+    fs::write(local.join("processor/tokenizer.json"), "bad")?;
+    assert!(export().is_err());
+    fs::write(local.join("processor/tokenizer.json"), "abc")?;
+    fs::rename(local.join("encoder"), local.join("elsewhere"))?;
+    std::os::unix::fs::symlink(local.join("elsewhere"), local.join("encoder"))?;
+    assert!(export().is_err());
+    Ok(())
+}
