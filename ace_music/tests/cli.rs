@@ -9,6 +9,9 @@ fn help_is_available_without_checkpoints() {
     assert!(out.status.success());
     let help = String::from_utf8(out.stdout).unwrap();
     assert!(help.contains("ACE Music") && help.contains("https://acemusic.ai"));
+    for flag in ["--no-abc", "--windowed", "--fixed-window", "--whole-song"] {
+        assert!(help.contains(flag));
+    }
 }
 
 #[cfg(feature = "metal")]
@@ -141,6 +144,64 @@ fn rejects_invalid_queue_controls() {
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("concurrency"));
     }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "requires cached ACE models and Metal"]
+fn generation_defaults_and_overrides() {
+    // 11 seconds crosses the first adaptive window at 10.24 seconds.
+    let generate = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ace_music"))
+            .args([
+                "generate",
+                "Soft piano",
+                "--local-files-only",
+                "--duration",
+                "11",
+                "--no-end",
+                "--seed",
+                "42",
+                "-o",
+                "-",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            out.status.success() && out.stdout.starts_with(b"RIFF"),
+            "{log}"
+        );
+        log
+    };
+    let default = generate(&[]);
+    for line in [
+        "Loading BF16",
+        "Loading DSpark",
+        "ABC score",
+        "Diffusion step 32/32",
+    ] {
+        assert!(default.contains(line), "{default}");
+    }
+    assert_eq!(default.matches("Rendering window").count(), 1);
+    let previous = generate(&[
+        "--bits",
+        "4",
+        "--no-abc",
+        "--draft-text",
+        "0",
+        "--draft-music",
+        "0",
+        "--steps",
+        "16",
+        "--sampler",
+        "midpoint",
+        "--windowed",
+    ]);
+    assert!(previous.contains("Loading Q4") && previous.contains("Diffusion step 16/16"));
+    assert!(!previous.contains("DSpark") && !previous.contains("ABC score"));
+    assert_eq!(previous.matches("Rendering window").count(), 2);
 }
 
 #[cfg(feature = "metal")]

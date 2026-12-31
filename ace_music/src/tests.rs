@@ -9,6 +9,43 @@ fn case() -> Request {
 }
 
 #[test]
+fn generation_defaults_and_batch_overrides() -> Result<()> {
+    #[cfg(feature = "metal")]
+    {
+        let config = Config::default();
+        assert_eq!(
+            (config.bits, config.draft_text, config.draft_music),
+            (16, 7, 4)
+        );
+    }
+    let base = Request::default();
+    assert!(base.abc);
+    assert_eq!(base.loop_depth, 2);
+    assert_eq!(base.render.sampler, Sampler::Midpoint);
+    assert_eq!((base.render.steps, base.render.redo), (32, 16));
+    assert!(base.render.whole_song && !base.render.fixed_window);
+    let jobs = base.batch_json(
+        r#"[
+        {"caption":"Piano","sampler":"midpoint"},
+        {"caption":"Bass","abc":false,"steps":16,"streaming":true},
+        {"caption":"Drums","fixed_window":true,"sampler":"euler"},
+        {"caption":"Strings","whole_song":false,"steps":9,"sampler":"ab3"}
+    ]"#,
+    )?;
+    assert!(jobs[0].abc && jobs[0].render.whole_song);
+    assert_eq!(jobs[0].render.steps, 32);
+    assert!(!jobs[1].abc && !jobs[1].render.whole_song && !jobs[1].render.fixed_window);
+    assert_eq!(jobs[1].render.steps, 16);
+    assert!(jobs[2].render.fixed_window && !jobs[2].render.whole_song);
+    assert_eq!(jobs[2].render.steps, 16);
+    assert!(!jobs[3].render.whole_song);
+    assert_eq!(jobs[3].render.steps, 9);
+    let restored = jobs[2].batch_json(r#"[{"whole_song":true}]"#)?;
+    assert!(restored[0].render.whole_song && !restored[0].render.fixed_window);
+    Ok(())
+}
+
+#[test]
 fn reference_chat_and_instrumental() {
     let mut r = case();
     r.lyrics = "\u{feff}  [Intro] \r\n[00:04] [Guitar]\n[*]".into();
@@ -239,6 +276,9 @@ fn rejects_cpu_before_checkpoint_access() {
 #[ignore = "requires cached Flash release and Metal"]
 fn end_to_end() -> Result<()> {
     let mut model = Model::new(Config {
+        bits: 4,
+        draft_text: 0,
+        draft_music: 0,
         local_files_only: true,
         ..Default::default()
     })?;
@@ -640,6 +680,8 @@ fn batch_queue_retires_rows_and_retains_prefixes() -> Result<()> {
     for draft in [0, 4] {
         let mut model = Model::new(Config {
             local_files_only: true,
+            bits: 4,
+            draft_text: 0,
             draft_music: draft,
             ..Default::default()
         })?;

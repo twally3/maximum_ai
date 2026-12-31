@@ -1,5 +1,4 @@
-#[cfg(any(feature = "metal", test))]
-use native::Result;
+use native::{Result, invalid};
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Sampler {
     Euler,
@@ -12,20 +11,36 @@ pub struct Render {
     pub sampler: Sampler,
     pub steps: usize,
     pub cfg_scale: f32,
+    /// Set to false for adaptive windowed rendering.
     pub whole_song: bool,
     pub redo: usize,
+    /// Use fixed 768-frame windows. Takes precedence over whole_song.
     pub fixed_window: bool,
 }
 impl Default for Render {
     fn default() -> Self {
         Self {
             sampler: Sampler::Midpoint,
-            steps: 16,
+            steps: 32,
             cfg_scale: 1.,
-            whole_song: false,
+            whole_song: true,
             redo: 16,
             fixed_window: false,
         }
+    }
+}
+
+impl Render {
+    /// Apply a named sampler preset. Set steps afterwards to override its interval count.
+    pub fn set_sampler(&mut self, name: &str) -> Result<()> {
+        (self.sampler, self.steps) = match name {
+            "midpoint" => (Sampler::Midpoint, Self::default().steps),
+            "ab3" => (Sampler::Ab3, 15),
+            "euler" | "euler16" => (Sampler::Euler, 16),
+            "euler50" => (Sampler::Euler, 50),
+            _ => return Err(invalid("Unknown sampler")),
+        };
+        Ok(())
     }
 }
 

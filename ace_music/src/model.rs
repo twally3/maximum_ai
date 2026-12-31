@@ -11,10 +11,13 @@ pub struct Config {
     pub model: PathBuf,
     pub local_files_only: bool,
     pub backend: Backend,
+    /// Language model and drafter precision: 4, 8 or 16 (BF16).
     pub bits: usize,
     /// Release the LM before loading the audio models for generation.
     pub staged: bool,
+    /// DSpark proposals per plan or ABC round. Set both caps to zero to skip DSpark.
     pub draft_text: usize,
+    /// DSpark proposals per music round. Zero disables music drafting.
     pub draft_music: usize,
     pub lora: Option<Adapter>,
     pub dit_lora: Option<Adapter>,
@@ -25,10 +28,10 @@ impl Default for Config {
             model: releases::ID.into(),
             local_files_only: false,
             backend: Backend::Auto,
-            bits: 4,
+            bits: 16,
             staged: false,
-            draft_text: 0,
-            draft_music: 0,
+            draft_text: 7,
+            draft_music: 4,
             lora: None,
             dit_lora: None,
         }
@@ -820,7 +823,8 @@ impl<'a> Timeline<'a> {
         while self.latent.len() / 128 < ids.len() {
             let previous = self.latent.len() / 128;
             let start = previous.saturating_sub(256);
-            let target = if opts.whole_song {
+            let whole_song = opts.whole_song && !opts.fixed_window;
+            let target = if whole_song {
                 if !closed {
                     break;
                 }
@@ -839,6 +843,7 @@ impl<'a> Timeline<'a> {
             let mut rng = Random::new(self.seed);
             let noise: Vec<_> = (0..(end - start) * 128).map(|_| rng.normal()).collect();
             let mut window = opts.clone();
+            window.whole_song = whole_song;
             if self.retake {
                 window.redo = 0;
                 self.retake = false;

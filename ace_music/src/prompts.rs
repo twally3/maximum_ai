@@ -1,5 +1,5 @@
 //! Flash prompt collection and per-song overrides for local batch generation.
-use crate::{Request, Result, Sampler, Sampling, ScoreEdit, invalid};
+use crate::{Request, Result, Sampling, ScoreEdit, invalid};
 use native::json::{self, Value};
 
 #[derive(Clone, Debug)]
@@ -155,23 +155,22 @@ impl Request {
                 }
                 "style_turn" => self.style_turn = v.boolean()?,
                 "style_slot" => self.style_slot = v.boolean()?,
-                "sampler" => {
-                    let (method, steps) = match v.string()? {
-                        "euler" | "euler16" => (Sampler::Euler, 16),
-                        "euler50" => (Sampler::Euler, 50),
-                        "ab3" => (Sampler::Ab3, 15),
-                        "midpoint" => (Sampler::Midpoint, 16),
-                        _ => return Err(invalid("Unknown sampler")),
-                    };
-                    self.render.sampler = method;
-                    self.render.steps = steps;
-                }
+                "sampler" => self.render.set_sampler(v.string()?)?,
                 "steps" => self.render.steps = v.usize()?,
                 "cfg_scale" => self.render.cfg_scale = v.f64()? as f32,
                 "redo" => self.render.redo = v.usize()?,
-                "streaming" => self.render.whole_song = !v.boolean()?,
-                "whole_song" => self.render.whole_song = v.boolean()?,
-                "fixed_window" => self.render.fixed_window = v.boolean()?,
+                "streaming" | "whole_song" => {
+                    self.render.whole_song = v.boolean()? == (key == "whole_song");
+                    if self.render.whole_song {
+                        self.render.fixed_window = false;
+                    }
+                }
+                "fixed_window" => {
+                    self.render.fixed_window = v.boolean()?;
+                    if self.render.fixed_window {
+                        self.render.whole_song = false;
+                    }
+                }
                 "sampling" => {
                     for (stage, fields) in v.object()? {
                         for (name, value) in fields.object()? {

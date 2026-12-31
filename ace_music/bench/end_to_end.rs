@@ -74,7 +74,8 @@ fn end_to_end_matrix() -> Result<()> {
     // same bit width. Audio precision is independent of the language model.
     let bits = match env::var("ACE_BITS") {
         Ok(value) => value.parse()?,
-        Err(env::VarError::NotPresent) => Config::default().bits,
+        // Keep the published Q4 benchmark reproducible across generation defaults.
+        Err(env::VarError::NotPresent) => 4,
         Err(error) => return Err(error.into()),
     };
     let mut model = Model::new(Config {

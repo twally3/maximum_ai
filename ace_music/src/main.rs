@@ -34,7 +34,8 @@ download   Verify and load the selected release [--audio-models]
   --duration SECONDS --max-duration SEC   0.08 to 600, default automatic
   --seed N --loop-depth 1|2|3             Default random seed, depth 2
   --bpm N --keyscale KEY --timesignature M --language CODE
-  --abc | --score PATH | --score-prefix PATH | --cover FILE_OR_DIR
+  --abc | --no-abc                        Generate an ABC score (default on)
+  --score PATH | --score-prefix PATH | --cover FILE_OR_DIR
   --score-format abc|midi|musicxml        Score output format
   --score-output PATH                     Save a score with the audio
   --retime BPM                            Recount beats to preserve melody pace
@@ -51,12 +52,14 @@ download   Verify and load the selected release [--audio-models]
   --no-end                                Disable early music EOS
   --STAGE-temperature N --STAGE-top-k N --STAGE-top-p N
   --STAGE-penalty N --STAGE-window N       STAGE is plan, abc, or music
-  --sampler midpoint|ab3|euler --steps N --cfg-scale N
-  --whole-song | --fixed-window --redo 12|16|32
+  --sampler midpoint|ab3|euler --steps N --cfg-scale N   Default midpoint, 32 steps
+  --whole-song | --windowed | --fixed-window            Default whole song
+  --redo 12|16|32                         Overlap margin in frames (default 16)
   --lora FILE SHA256 SCALE                Local language adapter
   --dit-lora FILE SHA256 SCALE            Local diffusion adapter
-  --draft-text N --draft-music N          DSpark proposals per round, 0–8
-  --bits 4|8|16 --backend auto|metal --local-files-only
+  --draft-text N --draft-music N          DSpark caps 0–8 (default 7 and 4, 0 and 0 disable)
+  --bits 4|8|16                           Default 16 (BF16)
+  --backend auto|metal --local-files-only
   --model ID_OR_PATH --revision COMMIT    Pinned release only
   -o, --output PATH                       WAV, FLAC, M4A or stage text. Use - for stdout
   --format wav|flac|m4a                   Select format for stdout or default path
@@ -239,10 +242,6 @@ mod cli {
             return Err(invalid("Unknown command. See --help"));
         }
         let mut c = Config::default();
-        if queue.input.is_some() || args.as_slice().iter().any(|arg| arg == "--count") {
-            c.draft_text = 7;
-            c.draft_music = 4;
-        }
         let mut example = None;
         let mut audio = None;
         let mut audio_format = None;
@@ -270,7 +269,6 @@ mod cli {
         let mut tempo = None;
         let mut remix = ScoreEdit::default();
         let mut r = Request {
-            abc: cmd == "score",
             seed: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos() as u32 as u64,
@@ -473,22 +471,13 @@ mod cli {
                 "--no-end" => r.no_end = true,
                 "--tokens" => tokens = Some(codes(&next()?)?),
                 "--latent" => latent = Some(next()?),
-                "--sampler" => {
-                    r.render.sampler = match next()?.as_str() {
-                        "midpoint" => Sampler::Midpoint,
-                        "ab3" => Sampler::Ab3,
-                        "euler" | "euler16" => Sampler::Euler,
-                        "euler50" => {
-                            steps.get_or_insert(50);
-                            Sampler::Euler
-                        }
-                        _ => return Err(invalid("Unknown sampler")),
-                    }
-                }
+                "--sampler" => r.render.set_sampler(&next()?)?,
                 "--steps" => steps = Some(next()?.parse()?),
                 "--cfg-scale" => r.render.cfg_scale = next()?.parse()?,
-                "--whole-song" => r.render.whole_song = true,
-                "--fixed-window" => r.render.fixed_window = true,
+                "--whole-song" | "--windowed" | "--fixed-window" => {
+                    r.render.whole_song = arg == "--whole-song";
+                    r.render.fixed_window = arg == "--fixed-window";
+                }
                 "--redo" => r.render.redo = next()?.parse()?,
                 "--lora" | "--dit-lora" => {
                     let adapter = Adapter {
@@ -564,7 +553,6 @@ mod cli {
             queue.root = root
                 .take()
                 .unwrap_or_else(|| PathBuf::from("outputs/ace_music"));
-            r.render.fixed_window = true;
             queue.normalize = !raw;
             queue.format = audio_format.clone().unwrap_or_else(|| "wav".into());
             queue.hiss = hiss;
@@ -767,13 +755,10 @@ mod cli {
             checkpoint.get_or_insert_with(|| dir.join("checkpoint.json"));
             save = Some(dir);
             summary = true;
-            r.render.fixed_window = true;
         }
-        r.render.steps = steps.unwrap_or(if r.render.sampler == Sampler::Ab3 {
-            15
-        } else {
-            16
-        });
+        if let Some(steps) = steps {
+            r.render.steps = steps;
+        }
         if cmd != "edit" && matches!(cmd, "encode" | "filter") != audio.is_some()
             || latent_only && cmd != "encode"
         {

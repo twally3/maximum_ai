@@ -4,7 +4,7 @@
 
 ## Quick start
 
-Run from the workspace root. The first generation downloads about 7.3 GiB. Build help works offline without weights.
+Run from the workspace root. A first generation with the defaults downloads about 12.7 GiB, including the BF16 language model and DSpark. Build help works offline without weights.
 
 ```sh
 cargo build --release --locked -p ace_music
@@ -16,18 +16,33 @@ target/release/ace_music generate \
 
 Listen to `outputs/ace/song.wav`. The default output path is `outputs/ace_music/song.wav`. Use a new path and save directory for each run. Existing files with those names are replaced. Use `-o - --format wav` for binary stdout. The CLI writes 24-bit WAV, FLAC or AAC in M4A with listening gain targeting −16 LUFS and oversampled soft clipping. Use `--raw` to skip processing. Use `--json` to print a single summary including seed, elapsed time, sample count per channel and available intermediates.
 
-To add vocals and have the model write a score, run
+To add vocals, run
 
 ```sh
 target/release/ace_music generate "Quiet downtempo synth pop, clear female voice, soft electric piano" \
   --lyrics $'[Verse]\nWe drew the sky on a scrap of paper\nFolded the stars and sent them away' \
-  --abc --bpm 96 --language en --duration 24 --seed 82 --sampler ab3 \
+  --bpm 96 --language en --duration 24 --seed 82 --sampler ab3 \
   --save outputs/verse --output outputs/verse/song.flac
 ```
 
 During generation the CLI reports model loading, plan and ABC token rates, music tokens against the budget, rendering windows, diffusion steps and decoder chunks on stderr. Music progress includes retained codes. The rate counts new codes and excludes time spent in streaming callbacks. Batch token counts cover the current group of songs. Use `-q` or `--quiet` to suppress progress. JSON, stage text and piped audio stay on stdout.
 
-For a new directory on each run, use `--out outputs/runs` with `generate`. This selects the reference CLI's fixed first window, writes `music.wav` and the composition files in a unique subdirectory, and prints JSON with the session path, token count, samples per channel and listening gain. `--staged` finishes composition and releases the language model before loading the renderers. This reduces peak memory and delays the first audio callback.
+For a new directory on each run, use `--out outputs/runs` with `generate`. This writes `music.wav` and the composition files in a unique subdirectory, and prints JSON with the session path, token count, samples per channel and listening gain. `--staged` finishes composition and releases the language model before loading the renderers. This reduces peak memory and delays the first audio callback.
+
+### Generation defaults
+
+The CLI and library use the same generation settings for individual songs and batches. Pass only the options you want to change.
+
+| Setting | Default | CLI override | Rust override |
+|---|---|---|---|
+| Language model precision | BF16 | `--bits 4` or `--bits 8` | `Config.bits` |
+| Generate ABC score | On | `--no-abc` | `Request.abc = false` |
+| Midpoint intervals | 32 | `--steps 16` | `Request.render.steps = 16` |
+| Rendering | Whole song | `--windowed` | `Request.render.whole_song = false` |
+| Plan and ABC proposals | 7 | `--draft-text 0` | `Config.draft_text = 0` |
+| Music proposals | 4 | `--draft-music 0` | `Config.draft_music = 0` |
+
+To use the previous single-song CLI settings, append `--bits 4 --no-abc --steps 16 --windowed --draft-text 0 --draft-music 0`. For the previous first window with `--out`, use `--fixed-window` in place of `--windowed`. The previous batch settings also used a fixed first window and kept DSpark enabled.
 
 ### Generating several songs
 
@@ -38,7 +53,7 @@ target/release/ace_music batch - --out outputs/ensemble --concurrency 3 \
   --seed 120 --no-end --duration 6 <<'JSON'
 [
   "Sparse brushed drums and soft piano",
-  {"caption":"Cello and pizzicato bass", "abc":true, "bpm":88},
+  {"caption":"Cello and pizzicato bass", "abc":false, "bpm":88},
   {"caption":"Muted trumpet and piano", "duration":8,
    "sampling":{"music":{"temperature":0.9,"top_k":150}}}
 ]
@@ -55,7 +70,7 @@ For several takes of one prompt, use `target/release/ace_music generate "Fingerp
 
 If an unfinished generated score contains complete bars, Flash keeps those bars. With no playable bar it can continue music generation without a score. A score-only request reports the failure.
 
-The library exposes `Request::batch_json`, `Request::with_example`, `examples`, `Model::plan_batch`, `score_batch`, `compose_batch`, `compose_batch_with_progress`, `render_composition` and `generate_batch`. Set draft lengths explicitly in the library. For large queues, collect compositions and render them one at a time to bound waveform memory.
+The library exposes `Request::batch_json`, `Request::with_example`, `examples`, `Model::plan_batch`, `score_batch`, `compose_batch`, `compose_batch_with_progress`, `render_composition` and `generate_batch`. For large queues, collect compositions and render them one at a time to bound waveform memory.
 
 ```rust
 use ace_music::{Config, Model, Request, Result};
@@ -68,11 +83,7 @@ fn compose() -> Result<()> {
         ..Default::default()
     };
     let songs = base.batch_json(r#"["Muted piano trio","Acoustic bass and brushes"]"#)?;
-    let mut model = Model::new(Config {
-        draft_text: 7,
-        draft_music: 4,
-        ..Default::default()
-    })?;
+    let mut model = Model::new(Config::default())?;
     let tracks = model.compose_batch(&songs, 2)?;
     for (i, track) in tracks.into_iter().enumerate() {
         let song = model.render_composition(&songs[i], track)?;
@@ -84,13 +95,13 @@ fn compose() -> Result<()> {
 
 ### Planning and composition
 
-The single-song CLI defaults to instrumental music without ABC and prints the chosen seed to stderr. Omit the seed or use a negative value for a new seed. The library defaults to ABC and seed zero. A duration sets a token budget. The model can finish early unless you use `--no-end`. Without a duration, the plan estimates the length and music can continue up to `--max-duration` (default 600 seconds) or the available 24,576-token context. Use 0.08 to 600 seconds. Each music frame represents 40 ms.
+The CLI and library generate instrumental music with an ABC score by default. The CLI prints the chosen seed to stderr. Omit the seed or use a negative value for a new seed. The library defaults to seed zero. A duration sets a token budget. The model can finish early unless you use `--no-end`. Without a duration, the plan estimates the length and music can continue up to `--max-duration` (default 600 seconds) or the available 24,576-token context. Use 0.08 to 600 seconds. Each music frame represents 40 ms.
 
 - Supply lyrics directly, via `--lyrics-file PATH` or from stdin with `--lyrics-file -`. The LM sees the first 4,096 characters of the prompt including headings. Empty lyrics and lines containing only bracketed tags count as instrumental.
 - Override the plan with `--bpm`, `--timesignature 6/8`, `--keyscale "D minor"` or `--language en`. Use `--plan-caption` to replace the plan description and `--plan-caption-prompt` to also use it as the prompt after planning.
-- Use `--abc` to write ABC, `--score FILE` for an existing ABC file or `--cover-audio FILE` to transcribe a recording with [SheetSage2](../sheetsage2/README.md). The cover uses the transcribed score. Supply the words separately for vocals.
+- Use `--abc` to enable score generation or `--no-abc` to skip it. Use `--score FILE` for an existing ABC file or `--cover-audio FILE` to transcribe a recording with [SheetSage2](../sheetsage2/README.md). The cover uses the transcribed score. Supply the words separately for vocals.
 - Set `--loop-depth` to 1, 2 (default) or 3. Change sampling by stage, for example `--plan-top-k 1`, `--abc-top-p 0.9`, `--music-temperature 0.9`, `--music-penalty 1.2` or `--music-window 50`. The [sampling presets](src/options.rs) give the defaults.
-- To enable DSpark with the MLX reference proposal counts, use `--draft-text 7 --draft-music 4`. See the [30-configuration comparison](bench/README.md) for speed and variation across seeds. Each stage accepts 0 to 8. The implementation verifies blocks against the selected target, restores convolution and recurrent state after rejections and samples from the residual distribution. For single requests drafting defaults to zero to avoid an extra 2.9 GiB download. The drafter uses the target precision and shares its vocabulary weights. See the [measured results](../BASELINE.md#ace-music-v1-flash).
+- DSpark defaults to `--draft-text 7 --draft-music 4`. Set both to zero to skip the drafter download and disable speculation. See the [30-configuration comparison](bench/README.md) for speed and variation across seeds. Each stage accepts 0 to 8. The implementation verifies blocks against the selected target, restores convolution and recurrent state after rejections and samples from the residual distribution. The drafter uses the target precision and shares its vocabulary weights. See the [measured results](../BASELINE.md#ace-music-v1-flash).
 - Use `--prefix FILE` to retain the beginning of an earlier composition. The prefix counts toward the duration. Use `--style FILE` for a style reference in the prompt. Both take JSON music codes. Style also accepts a prepared reference directory, a recording or a session containing audio. Choose `--style-as slot|turn|both` to control where it appears. Add `--style-turn` to include an earlier chat turn and `--no-style-slot` to use only that turn.
 - Supply `--style-latent FILE` with the matching style codes or `--voice TOKENS LATENT WORDS` with a saved clip and its UTF-8 lyrics file. Prepared clips need an even number of frames, at most 526. Provide new lyrics for a voice reference. Flash generates an ABC guide for a new vocal and uses the voice clip for diffusion when both references are present. The model renders the song in one pass and discards the clip before decoding.
 
@@ -195,7 +206,9 @@ dir=outputs/ace
   --save outputs/edit -o outputs/edit/song.flac
 ```
 
-The default midpoint solver uses 16 intervals. AB3 uses 15 with a midpoint start. Euler uses 16. Set `--steps` to 1–100 and `--cfg-scale` to 1–20. Guidance above one requires two evaluations per velocity. The default timeline starts with 256 frames, adds 512 at a time and carries 256 frames of overlap. Set `--redo 12|16|32` for the overlap margin, `--fixed-window` to start with 768 frames or `--whole-song` for one diffusion pass. Whole-song memory and attention cost grow with duration. Streaming crossfades the PCM at window boundaries, so decoding the final latent can sound slightly different there.
+The default midpoint solver uses 32 intervals. AB3 uses 15 with a midpoint start. Euler uses 16. Set `--steps` to 1–100 and `--cfg-scale` to 1–20. Guidance above one requires two evaluations per velocity.
+
+By default, `--whole-song` waits for all music tokens and runs diffusion on the complete song. Memory and attention cost grow with duration. For long songs or earlier audio callbacks, use `--windowed` to start with 256 frames, or `--fixed-window` to start with 768. Both add 512 frames at a time and carry 256 frames of overlap. Set `--redo 12|16|32` for the overlap margin (default 16). It has no effect on a new whole-song render without reference audio. Streaming crossfades the PCM at window boundaries, so decoding the final latent can sound slightly different there.
 
 ## Library
 
@@ -210,7 +223,6 @@ fn main() -> Result<()> {
         caption: "Piano and soft brushed drums".into(),
         duration: Some(6.0),
         no_end: true,
-        abc: false,
         seed: 123,
         ..Request::default()
     };
@@ -219,20 +231,22 @@ fn main() -> Result<()> {
 }
 ```
 
+Set `Config` fields before calling `Model::new`. For example, `Config { bits: 4, draft_text: 0, draft_music: 0, ..Config::default() }` loads Q4 without DSpark. Set `request.abc = false` to skip score generation. Use `request.render = ace_music::Render { steps: 16, whole_song: false, ..Default::default() }` for adaptive windows. Set `request.render.fixed_window = true` to select fixed windows. This takes precedence over `whole_song`.
+
 The library is silent by default. Call `model.set_progress_handler(|line| eprintln!("{line}"))` for the same stage updates as the CLI. Call `model.clear_progress_handler()` to stop them. Streaming and checkpoint callbacks work independently.
 
 Reuse the [Model](src/model.rs) across requests. Components load on demand. `preload` warms all three. `stream` passes stable blocks of unprocessed interleaved stereo floats to a fallible callback and returns the composition and latent. Returning an error cancels generation at the callback. `plan`, `score`, `compose`, `render`, `variation`, `edit` and `decode` expose individual stages. `stream_with_progress` and `generate_with_progress` report the plan, score and committed codes and support cancellation. `encode_latent`, `tokenize`, `encode`, `reference_at`, `recognize_voice` and `filter` handle recordings. Use `recognize` and `lyric_lines` for timed lyrics. Pass the source PCM to `edit_with_audio` to retain samples outside the joins. `save_audio_with_gain` returns the applied linear gain. Library edit ranges use 25 Hz frame indices with an exclusive end.
 
 ## Checkpoints
 
-[Flash revision 24af681](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/tree/24af681c6be59f85cca8213a898de2e0b854ea04) is pinned in [releases.rs](src/releases.rs). The [workspace resolver](../checkpoints/README.md) verifies each required file against its SHA-256 before use. Select the 4-bit (default), 8-bit or BF16 language model with `--bits 4|8|16`. They share the same tokenizer and loop parameters. The diffusion tower and its two text encoders use BF16 and the decoder uses FP16. The model cache and generated outputs are ignored by Git.
+[Flash revision 24af681](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/tree/24af681c6be59f85cca8213a898de2e0b854ea04) is pinned in [releases.rs](src/releases.rs). The [workspace resolver](../checkpoints/README.md) verifies each required file against its SHA-256 before use. Select the 4-bit, 8-bit or BF16 (default) language model with `--bits 4|8|16`. They share the same tokenizer and loop parameters. The diffusion tower and its two text encoders use BF16 and the decoder uses FP16. The model cache and generated outputs are ignored by Git.
 
 ```sh
-target/release/ace_music download --bits 4
+target/release/ace_music download
 target/release/ace_music plan "Lyrical upright bass" --local-files-only --seed 5
 ```
 
-`--model` accepts the pinned ID or a matching local snapshot under `models/`. `--revision` accepts the pinned commit. Offline covers also need the two SheetSage2 checkpoints. Automatic lyrics require the Parakeet GGUF. For offline audio import and filtering, run `download --audio-models` online once. This also verifies the BF16 LM (about 3.6 GiB), the MS2 encoder (161 MiB), tokenizer adapter and projector (273 MiB) and Hissyfilter (under 1 MiB). The optional drafter adds about 2.9 GiB and can be cached with `download --draft-text 7`. Model memory exceeds the on-disk size because projections are packed for matrix multiplication. Validation used a 48 GiB M3 Max.
+`--model` accepts the pinned ID or a matching local snapshot under `models/`. `--revision` accepts the pinned commit. Offline covers also need the two SheetSage2 checkpoints. Automatic lyrics require the Parakeet GGUF. For offline audio import and filtering, run `download --audio-models` online once. This also verifies the BF16 LM (about 3.6 GiB), the MS2 encoder (161 MiB), tokenizer adapter and projector (273 MiB) and Hissyfilter (under 1 MiB). The default download includes the 2.9 GiB drafter. Model memory exceeds the on-disk size because projections are packed for matrix multiplication. Validation used a 48 GiB M3 Max.
 
 Local `--lora FILE SHA256 SCALE` and `--dit-lora FILE SHA256 SCALE` accept one safetensors file per tower under `models/`. Use the effective positive scale including any alpha/rank factor, up to 2. The loader checks the digest, supported linear projections, paired A/B shapes and finite values. See [adapter.rs](src/adapter.rs) for supported keys.
 
@@ -244,7 +258,7 @@ cargo test --offline --locked -p ace_music --no-default-features
 cargo test --offline --locked -p ace_music --no-default-features --features covers
 cargo test --offline --locked -p ace_music --no-default-features --features metal
 # Cache the default model and optional recording components on a Metal Mac
-cargo run --release --locked -p ace_music -- download --audio-models --draft-text 7
+cargo run --release --locked -p ace_music -- download --audio-models
 cargo test --offline --locked --release -p ace_music --lib -- --ignored --skip speculative_matrix --skip end_to_end_matrix --nocapture --test-threads=1
 ```
 
