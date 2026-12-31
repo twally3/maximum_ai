@@ -1001,7 +1001,7 @@ impl Model {
             return Err(invalid("Recording exceeds 600 seconds"));
         }
         let range = reference_window(&x, kind, start)?;
-        self.encode_passage(x, range, words)
+        self.encode_passage(x, range, kind, words)
     }
 
     /// Choose an isolated vocal passage using timed words and the pauses
@@ -1025,7 +1025,7 @@ impl Model {
                 "No words recognized in this passage. Use --voice-audio with a lyrics file",
             ));
         }
-        let clip = self.encode_passage(x, range, &lyrics)?;
+        let clip = self.encode_passage(x, range, ReferenceKind::Voice, &lyrics)?;
         Ok(Voice {
             lyrics,
             latent: clip.latent,
@@ -1037,6 +1037,7 @@ impl Model {
         &mut self,
         mut x: Tensor,
         range: std::ops::Range<usize>,
+        kind: ReferenceKind,
         words: &str,
     ) -> Result<Recording> {
         let n = range.len();
@@ -1052,6 +1053,7 @@ impl Model {
         x.data.truncate(n * 2);
         x.rows = n + 26 * 1920;
         x.data.resize(x.rows * 2, 0.);
-        self.encode(&x, "", words)
+        let (caption, lyrics) = kind.tokenizer_text(words);
+        self.encode(&x, caption, lyrics)
     }
 }

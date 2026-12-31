@@ -9,6 +9,33 @@ pub enum ReferenceKind {
     Voice,
 }
 
+#[cfg(any(feature = "metal", test))]
+impl ReferenceKind {
+    // Match the clip descriptions in ACE's engine.make_reference.
+    pub(crate) fn tokenizer_text(self, words: &str) -> (&'static str, &str) {
+        match self {
+            Self::Voice => (
+                "Solo singing voice, a cappella, no instruments",
+                words.trim(),
+            ),
+            Self::Style => ("A song", ""),
+        }
+    }
+}
+
+#[test]
+fn reference_tokenizer_prompts() {
+    let words = "  First line\nSecond line\n";
+    assert_eq!(
+        ReferenceKind::Voice.tokenizer_text(words),
+        (
+            "Solo singing voice, a cappella, no instruments",
+            "First line\nSecond line"
+        )
+    );
+    assert_eq!(ReferenceKind::Style.tokenizer_text(words), ("A song", ""));
+}
+
 pub fn reference_window(
     audio: &Tensor,
     kind: ReferenceKind,
