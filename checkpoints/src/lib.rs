@@ -2,6 +2,7 @@
 mod hub;
 mod pinned;
 pub use pinned::PinnedFiles;
+#[cfg_attr(target_os = "linux", path = "sha256_linux.rs")]
 mod sha256;
 mod verify;
 

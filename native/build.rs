@@ -1,6 +1,10 @@
 mod metal_build;
 
 fn main() {
+    // Linux consumers can use the portable checkpoint and data readers.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        return;
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         panic!("The native crate currently supports macOS only");
     }

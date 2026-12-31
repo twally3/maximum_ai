@@ -14,10 +14,26 @@ fn sha256_matches_known_file_digests() -> Result<()> {
     );
     // One byte past the read buffer, cross-checked with shasum -a 256.
     fs::write(&path, vec![0; 1_048_577])?;
-    assert_eq!(
-        sha256_file(&path)?,
-        "2cb74edba754a81d121c9db6833704a8e7d417e5b13d1a19f4a52f007d644264"
-    );
+    let expected = "2cb74edba754a81d121c9db6833704a8e7d417e5b13d1a19f4a52f007d644264";
+    assert_eq!(sha256_file(&path)?, expected);
+    assert_eq!(sha256_reader(fs::File::open(&path)?)?, expected);
+    Ok(())
+}
+
+#[test]
+fn sha256_reader_respects_limits_and_propagates_read_errors() -> Result<()> {
+    use std::io::{self, Read};
+
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("checkpoint read failed"))
+        }
+    }
+
+    assert_eq!(sha256_reader(b"abcdef".as_slice().take(3))?, ABC);
+    let error = sha256_reader(b"abc".as_slice().chain(Broken)).unwrap_err();
+    assert_eq!(error.to_string(), "checkpoint read failed");
     Ok(())
 }
 
