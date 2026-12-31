@@ -50,6 +50,9 @@ impl Target {
 
     fn check_total(total: usize, limit: usize) -> Result<(), String> {
         if limit == 0 {
+            #[cfg(h3_cuda)]
+            return Err("Insufficient free CUDA memory for the automatic H3 budget".into());
+            #[cfg(not(h3_cuda))]
             return Err("Insufficient unified memory for the automatic H3 budget. The estimated minimum is 28 GiB plus the system reserve.".into());
         }
         if total > limit {

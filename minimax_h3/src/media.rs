@@ -2,10 +2,17 @@ use crate::{
     dit::{Kind, Target},
     image::{Image, fit},
 };
+#[cfg(h3_cuda)]
+#[path = "cuda/media.rs"]
+mod linux;
+#[cfg(h3_cuda)]
+pub use linux::{load, save};
+#[cfg(h3_metal)]
 use std::{
     ffi::{CString, c_char},
     path::Path,
 };
+#[cfg(h3_metal)]
 unsafe extern "C" {
     fn h3_read_sound(path: *const c_char, data: *mut f32, capacity: i32) -> i32;
     fn h3_read_frames(
@@ -44,9 +51,11 @@ impl Reference {
     }
 }
 
+#[cfg(h3_metal)]
 fn name(path: &Path) -> CString {
     CString::new(path.as_os_str().as_encoded_bytes()).unwrap()
 }
+#[cfg(h3_metal)]
 pub fn load(
     path: &Path,
     kind: Kind,
@@ -105,6 +114,7 @@ pub fn load(
         audio,
     })
 }
+#[cfg(h3_metal)]
 pub fn save(path: &Path, target: &Target, video: &[u8], audio: &[f32]) -> Result<(), String> {
     let [h, w] = target.grid.map(|x| x * 32);
     assert_eq!(video.len(), target.frames * h * w * 4);
@@ -127,6 +137,7 @@ pub fn save(path: &Path, target: &Target, video: &[u8], audio: &[f32]) -> Result
     }
     Ok(())
 }
+#[cfg(h3_metal)]
 #[test]
 #[ignore = "uses AVFoundation codecs"]
 fn media_round_trip() {

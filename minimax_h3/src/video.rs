@@ -8,6 +8,9 @@ use crate::{
 };
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
+#[cfg(h3_cuda)]
+#[path = "cuda/stitch.rs"]
+mod stitch;
 
 // Tile coordinates in latent units. Spread overlap slack over the seams.
 fn tiles(size: usize) -> Vec<usize> {
@@ -233,13 +236,7 @@ pub fn encode(dir: &Vae, images: &[Image], rng: &mut Noise) -> Vec<f32> {
 }
 // The decoder always works on seven-latent tiles of the same shape.
 // Share the rotation table and fixed normalization weights across tiles.
-fn decode_patches(
-    w: &Weights,
-    data: &[f32],
-    cs: &Tensor,
-    unit: &Tensor,
-    zero: &Tensor,
-) -> Vec<u16> {
+fn decode_patches(w: &Weights, data: &[f32], cs: &Tensor, unit: &Tensor, zero: &Tensor) -> Tensor {
     let batch = data.len() / (24 * (cs.n - 5));
     let n = cs.n - 5;
     let z = w.linear(&Tensor::floats(data, 24), "post_quant_conv");
@@ -269,7 +266,7 @@ fn decode_patches(
         w.get("decoder.norm_out.weight"),
         w.get("decoder.norm_out.bias"),
     );
-    w.linear(&x, "decoder.proj_out").read()
+    w.linear(&x, "decoder.proj_out")
 }
 
 fn unpack(patches: &[u16], h: usize, width: usize) -> Vec<f32> {
@@ -289,6 +286,8 @@ fn unpack(patches: &[u16], h: usize, width: usize) -> Vec<f32> {
 }
 pub fn decode(dir: &Vae, latents: &[f32], target: &dit::Target) -> Vec<u8> {
     let w = Weights::open(&dir.shards);
+    #[cfg(h3_cuda)]
+    w.prefetch_decoder();
     let stats = Stats::load(&dir.config);
     let [h, width] = target.grid.map(|v| v * 2);
     let (a, b) = (h.min(16), width.min(16));
@@ -308,6 +307,28 @@ pub fn decode(dir: &Vae, latents: &[f32], target: &dit::Target) -> Vec<u8> {
         .into_iter()
         .flat_map(|y| xs.iter().map(move |&x| (y, x)))
         .collect();
+    let decode = |i: usize, batch: &[(usize, usize)]| {
+        let mut z = Vec::with_capacity(batch.len() * n * 24);
+        for &(y, x) in batch {
+            for t in i * 5..i * 5 + 7 {
+                for r in y..y + a {
+                    for col in x..x + b {
+                        let patch = (t * h / 2 + r / 2) * (width / 2) + col / 2;
+                        for c in 0..24 {
+                            z.push(
+                                stats.restore(latents[patch * 96 + 4 * c + r % 2 * 2 + col % 2], c),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        decode_patches(&w, &z, &cs, &unit, &zero)
+    };
+    #[cfg(h3_cuda)]
+    if let Some(pixels) = stitch::decode(target, &positions, decode) {
+        return pixels;
+    }
     // Only owned CPU data crosses threads. Bound the queue to one tile so
     // that stitching can overlap Metal without retaining the whole movie.
     std::thread::scope(|scope| {
@@ -315,23 +336,7 @@ pub fn decode(dir: &Vae, latents: &[f32], target: &dit::Target) -> Vec<u8> {
         let output = scope.spawn(move || assemble(target, rx));
         for i in 0..target.frames / 17 {
             for pair in positions.chunks(2) {
-                let mut z = Vec::with_capacity(pair.len() * n * 24);
-                for &(y, x) in pair {
-                    for t in i * 5..i * 5 + 7 {
-                        for r in y..y + a {
-                            for col in x..x + b {
-                                let patch = (t * h / 2 + r / 2) * (width / 2) + col / 2;
-                                for c in 0..24 {
-                                    z.push(stats.restore(
-                                        latents[patch * 96 + 4 * c + r % 2 * 2 + col % 2],
-                                        c,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                let mut patches = decode_patches(&w, &z, &cs, &unit, &zero);
+                let mut patches = decode(i, pair).read();
                 let second = (pair.len() == 2).then(|| patches.split_off(patches.len() / 2));
                 tx.send(patches).unwrap();
                 if let Some(next) = second {
@@ -380,7 +385,7 @@ fn assemble(target: &dit::Target, patches: std::sync::mpsc::Receiver<Vec<u16>>) 
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "requires Metal and H3 video VAE"]
+    #[ignore = "requires a GPU and H3 video VAE"]
     fn decoder_tiles_are_independent() {
         let _pool = crate::Pool::new();
         let _dev = gpu::init();
@@ -401,7 +406,7 @@ mod tests {
         let zero = Tensor::floats(&[0.; 2048], 2048);
         let mut rng = Noise(86);
         let data: Vec<_> = (0..2 * n * 24).map(|_| rng.normal()).collect();
-        let decode = |input: &[f32]| decode_patches(&w, input, &cs, &unit, &zero);
+        let decode = |input: &[f32]| decode_patches(&w, input, &cs, &unit, &zero).read();
         let pair = decode(&data);
         let separate: Vec<_> = data.chunks_exact(n * 24).flat_map(decode).collect();
         crate::report_digest(
@@ -409,12 +414,37 @@ mod tests {
             pair.iter().copied().flat_map(u16::to_le_bytes),
         );
         assert_eq!(pair.len(), separate.len());
+        #[cfg(h3_metal)]
         assert!(pair == separate, "batching changed a decoded tile");
+        #[cfg(h3_cuda)]
+        {
+            // cuBLAS may choose a different reduction order for a single
+            // tile. Hold the GEMM shape fixed and replace only the neighbor
+            // when testing exact independence in each slot.
+            for (tile, expected) in data
+                .chunks_exact(n * 24)
+                .zip(pair.chunks_exact(pair.len() / 2))
+            {
+                let repeated = decode(&tile.repeat(2));
+                assert!(
+                    repeated.chunks_exact(expected.len()).all(|x| x == expected),
+                    "neighbor changed a decoded tile"
+                );
+            }
+            let mae = pair
+                .iter()
+                .zip(&separate)
+                .map(|(&a, &b)| (fp(a) - fp(b)).abs() as f64)
+                .sum::<f64>()
+                / pair.len() as f64;
+            eprintln!("CUDA single versus paired tile MAE {mae}");
+            assert!(mae < 0.02, "unexpected normalized pixel error {mae}");
+        }
         gpu::trim();
     }
 
     #[test]
-    #[ignore = "requires Metal and H3 video VAE"]
+    #[ignore = "requires a GPU and H3 video VAE"]
     fn round_trip() {
         let _pool = crate::Pool::new();
         let _dev = gpu::init();
@@ -460,4 +490,27 @@ mod tests {
         eprintln!("VAE pixel MAE {mae} {:?}", &pixels[0..12]);
         assert!(mae < 15.);
     }
+}
+
+#[cfg(h3_cuda)]
+#[test]
+#[ignore = "requires CUDA and the full H3 video VAE"]
+fn benchmark_cuda_decode() {
+    let _guard = gpu::init();
+    let dir = crate::model::vae(&crate::model::cached(), "vae").unwrap();
+    let target = dit::Target {
+        frames: 124,
+        grid: [15, 27],
+        steps: 5,
+        max_tokens: dit::Target::MAX_TOKENS,
+    };
+    let mut rng = Noise(42);
+    let data: Vec<_> = (0..target.video_tokens() * 96)
+        .map(|_| rng.normal())
+        .collect();
+    let start = std::time::Instant::now();
+    let pixels = decode(&dir, &data, &target);
+    eprintln!("Video decode {:.3}s", start.elapsed().as_secs_f64());
+    assert_eq!(pixels.len(), 124 * 864 * 480 * 4);
+    crate::report_digest("cuda-video.bgra", pixels.into_iter());
 }

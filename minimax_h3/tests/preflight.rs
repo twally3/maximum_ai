@@ -1,5 +1,5 @@
 //! Run the CLI in an isolated workspace so even a regression cannot start inference.
-#![cfg(h3_metal)]
+#![cfg(any(h3_metal, h3_cuda))]
 
 #[path = "../../native/src/test_dir.rs"]
 mod test_dir;
@@ -7,7 +7,7 @@ use minimax_h3::releases::H3;
 use std::{fs, path::Path, process::Command};
 
 #[test]
-#[ignore = "requires Metal and the cached H3 tokenizer"]
+#[ignore = "requires a GPU and the cached H3 tokenizer"]
 fn invalid_inputs_fail_before_resolving_shards() -> native::Result<()> {
     let tmp = test_dir::TestDir::new();
     fs::create_dir(tmp.0.join("checkpoints"))?;
@@ -26,6 +26,25 @@ fn invalid_inputs_fail_before_resolving_shards() -> native::Result<()> {
         );
         Ok(())
     };
+    #[cfg(h3_cuda)]
+    {
+        let existing = tmp.0.join("clip-seed-7.avi");
+        fs::write(&existing, "existing output")?;
+        check(
+            &[
+                "t2va",
+                "--prompt",
+                "pan",
+                "--also-seed",
+                "7",
+                "--output",
+                "clip.avi",
+            ],
+            "Output already exists: clip-seed-7.avi",
+        )?;
+        assert_eq!(fs::read(existing)?, b"existing output");
+        assert!(!tmp.0.join("clip.avi").exists());
+    }
     fs::write(tmp.0.join("bad.png"), "invalid image")?;
     check(
         &["fl2va", "--first", "bad.png", "--prompt", "pan"],

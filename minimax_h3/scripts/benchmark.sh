@@ -2,7 +2,18 @@
 # Match the CLI schedule. Run each size in a separate process.
 set -eu
 cd "$(dirname "$0")/../.."
-cargo build --release --offline --locked -p minimax_h3
+case $(uname -s) in
+    Linux)
+        cargo build --release --offline --locked -p minimax_h3 --no-default-features --features cuda
+        extension=avi
+        time_flag=-v
+        ;;
+    *)
+        cargo build --release --offline --locked -p minimax_h3
+        extension=mp4
+        time_flag=-l
+        ;;
+esac
 case ${H3_ADAPTER:-} in
     '') points=50 ;;
     turbo-4) points=5 ;;
@@ -18,16 +29,16 @@ if [ "$#" = 0 ]; then
 fi
 generate() {
     if [ -n "${H3_ADAPTER:-}" ]; then set -- "$@" --adapter "$H3_ADAPTER"; fi
-    MEM=1 /usr/bin/time -l target/release/minimax_h3 t2va --local-files-only "$@"
+    MEM=1 /usr/bin/time "$time_flag" target/release/minimax_h3 t2va --local-files-only "$@"
 }
 for size do
     out="$dir/$size"
-    if [ -f "$out.mp4" ]; then echo "Already exists: $out.mp4" >&2; exit 1; fi
+    if [ -f "$out.$extension" ]; then echo "Already exists: $out.$extension" >&2; exit 1; fi
     echo "$(date) $size ${H3_ADAPTER:-base} schedule points ${H3_STEPS:-$points} cache threshold ${H3_CACHE_THRESHOLD:-0}"
     generate --width "${size%x*}" --height "${size#*x}" \
         --frames "${H3_FRAMES:-120}" --steps "${H3_STEPS:-$points}" --seed 86 --cache-threshold "${H3_CACHE_THRESHOLD:-0}" \
-        --prompt "$prompt" --output "$out.mp4" >"$out.log" 2>&1 || {
+        --prompt "$prompt" --output "$out.$extension" >"$out.log" 2>&1 || {
         tail -40 "$out.log" >&2; exit 1;
     }
-    grep -E 'Wrote|peak memory footprint|maximum resident set size|real ' "$out.log"
+    grep -E 'Wrote|peak memory footprint|[Mm]aximum resident set size|real ' "$out.log"
 done

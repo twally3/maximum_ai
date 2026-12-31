@@ -1,7 +1,9 @@
+#[cfg(h3_metal)]
 use std::{
     ffi::{CString, c_char},
     path::Path,
 };
+#[cfg(h3_metal)]
 unsafe extern "C" {
     fn h3_image_load(
         file: *const c_char,
@@ -20,6 +22,7 @@ impl Image {
     pub fn grid(&self) -> (usize, usize) {
         (self.w / 16, self.h / 16)
     }
+    #[cfg(h3_metal)]
     pub fn load(
         path: &Path,
         grid: [usize; 2],

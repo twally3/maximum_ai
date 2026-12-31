@@ -1,4 +1,7 @@
 use crate::{gpu::Tensor, quant};
+#[cfg(h3_cuda)]
+#[path = "cuda/stream.rs"]
+mod stream;
 use std::{
     cell::OnceCell, collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path, rc::Rc,
 };
@@ -6,12 +9,22 @@ struct Entry {
     f32_storage: bool,
     q8: bool,
     packed: OnceCell<Tensor>,
+    #[cfg(h3_cuda)]
+    host: OnceCell<crate::gpu::HostProjection>,
     file: Rc<File>,
     offset: u64,
     shape: Vec<usize>,
     data: OnceCell<Tensor>,
 }
 pub struct Weights {
+    #[cfg(h3_cuda)]
+    reader: std::cell::RefCell<stream::Stream>,
+    #[cfg(h3_cuda)]
+    arena: Option<Rc<crate::gpu::HostArena>>,
+    #[cfg(h3_cuda)]
+    pub(crate) host_bytes: std::cell::Cell<usize>,
+    #[cfg(h3_cuda)]
+    pub(crate) cache_bytes: std::cell::Cell<usize>,
     entries: HashMap<String, Entry>,
     pub(crate) deltas: HashMap<String, crate::adapter::Delta>,
     pub(crate) metadata: HashMap<String, String>,
@@ -113,6 +126,8 @@ impl Weights {
                             f32_storage,
                             q8,
                             packed: OnceCell::new(),
+                            #[cfg(h3_cuda)]
+                            host: OnceCell::new(),
                             file: f.clone(),
                             offset,
                             shape,
@@ -127,6 +142,14 @@ impl Weights {
         }
         assert!(!map.is_empty(), "No checkpoint shards");
         Self {
+            #[cfg(h3_cuda)]
+            reader: std::cell::RefCell::default(),
+            #[cfg(h3_cuda)]
+            arena: None,
+            #[cfg(h3_cuda)]
+            host_bytes: std::cell::Cell::new(0),
+            #[cfg(h3_cuda)]
+            cache_bytes: std::cell::Cell::new(usize::MAX),
             entries: map,
             deltas: HashMap::new(),
             metadata,
@@ -134,7 +157,7 @@ impl Weights {
     }
     // The memory probe runs block 0. Count the weights that production
     // retains for blocks 1..49 without making those allocations.
-    #[cfg(test)]
+    #[cfg(all(test, h3_metal))]
     pub fn remaining_block_bytes(&self) -> u64 {
         self.entries
             .iter()
@@ -182,6 +205,10 @@ impl Weights {
             },
             e.shape[1..].iter().product(),
             |words| {
+                #[cfg(h3_cuda)]
+                if self.reader.borrow_mut().fill(k, words, e.f32_storage) {
+                    return;
+                }
                 if e.f32_storage {
                     let mut buf = vec![0; 4 * words.len().min(1 << 20)];
                     for (i, chunk) in words.chunks_mut(1 << 20).enumerate() {
@@ -208,16 +235,56 @@ impl Weights {
     pub fn linear(&self, x: &Tensor, k: &str) -> Tensor {
         self.projection(k)(x)
     }
+    fn read_packed(&self, key: &str, entry: &Entry) -> Tensor {
+        let raw = self.read_uncached(key);
+        if entry.q8 { raw } else { quant::pack(raw) }
+    }
+
     fn packed<'a>(&self, key: &str, entry: &'a Entry) -> &'a Tensor {
-        entry.packed.get_or_init(|| {
-            let raw = self.read_uncached(key);
-            if entry.q8 { raw } else { quant::pack(raw) }
-        })
+        entry.packed.get_or_init(|| self.read_packed(key, entry))
+    }
+
+    fn expand_projection(&self, key: &str, entry: &Entry) -> Tensor {
+        #[cfg(h3_cuda)]
+        if entry.packed.get().is_none() {
+            let bytes = entry.shape[0] / 32 * 36 * entry.shape[1];
+            let Some(left) = self.cache_bytes.get().checked_sub(bytes) else {
+                // Keep overflow in CPU memory when possible. A subsequent
+                // pass then needs only a DMA, even under file-cache pressure.
+                if entry.q8 {
+                    let read = |data: &mut [u16]| {
+                        if !self.reader.borrow_mut().fill(key, data, false) {
+                            let buf = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    data.as_mut_ptr().cast(),
+                                    std::mem::size_of_val(data),
+                                )
+                            };
+                            entry.file.read_exact_at(buf, entry.offset).unwrap();
+                        }
+                    };
+                    if entry.host.get().is_none() && self.host_bytes.get() < bytes {
+                        return Tensor::expand_upload(entry.shape[0], entry.shape[1], read);
+                    }
+                    let host = entry.host.get_or_init(|| {
+                        let left = self.host_bytes.get() - bytes;
+                        self.host_bytes.set(left);
+                        crate::gpu::HostProjection::new(bytes / 2, self.arena.as_ref(), read)
+                    });
+                    return host.expand(entry.shape[0], entry.shape[1]);
+                }
+                // Reserve space for activations. Only the expanded projection
+                // survives this call when the packed cache is full.
+                return quant::expand(&self.read_packed(key, entry));
+            };
+            self.cache_bytes.set(left);
+        }
+        quant::expand(self.packed(key, entry))
     }
 
     // The ordinary path populates these same caches on first use. The
     // AdaLN matrix streams once during setup and is never a resident weight.
-    #[cfg(test)]
+    #[cfg(all(test, h3_metal))]
     pub fn preload_block(&self, index: usize) {
         let prefix = format!("transformer_blocks.{index}.");
         let mut matrices = 0;
@@ -239,6 +306,17 @@ impl Weights {
 
     // Keep the expanded matrix alive for the duration of a tiled projection.
     pub fn projection<'a>(&'a self, k: &str) -> impl Fn(&Tensor) -> Tensor + use<'a> {
+        self.projector::<false>(k)
+    }
+
+    #[cfg(h3_cuda)]
+    pub fn gated_projection<'a>(&'a self, k: &str) -> impl Fn(&Tensor) -> Tensor + use<'a> {
+        self.projector::<true>(k)
+    }
+
+    // The CUDA block can consume the base result in a fused adapter
+    // kernel. Keep bias and weight loading identical across both paths.
+    pub(crate) fn base_projection<'a>(&'a self, k: &str) -> impl Fn(&Tensor) -> Tensor + use<'a> {
         let bias = format!("{k}.bias");
         let b = self.has(&bias).then(|| self.get(&bias));
         let key = format!("{k}.weight");
@@ -251,15 +329,35 @@ impl Weights {
             let w = self.read_uncached(&key);
             if e.q8 { quant::expand(&w) } else { w }
         } else if e.q8 || k.starts_with("transformer_blocks.") {
-            quant::expand(self.packed(&key, e))
+            self.expand_projection(&key, e)
         } else {
             self.get(&key).clone()
         };
+        move |x| x.linear(&weight, b)
+    }
+
+    fn projector<'a, const GATED: bool>(
+        &'a self,
+        k: &str,
+    ) -> impl Fn(&Tensor) -> Tensor + use<'a, GATED> {
+        let base = self.base_projection(k);
         let delta = self.deltas.get(k);
         move |x| {
-            let out = x.linear(&weight, b);
+            let out = base(x);
             if let Some(d) = delta {
+                #[cfg(h3_cuda)]
+                if GATED && let Some(y) = d.gated(x, &out) {
+                    return y;
+                }
                 d.apply(x, &out);
+            }
+            #[cfg(h3_cuda)]
+            if GATED {
+                assert!(out.d.is_multiple_of(2));
+                let y = Tensor::new(out.n, out.d / 2);
+                let len = y.n * y.d;
+                crate::gpu::map("packed_swiglu", &[&out, &y], &[len, y.d], len);
+                return y;
             }
             out
         }
@@ -393,5 +491,52 @@ fn text_conversion_keeps_layer_49_and_vision_but_drops_layer_50_and_head() -> na
         Some(1.)
     );
     assert_eq!(converted.floats("model.visual.patch_embed.weight"), [4.5]);
+    Ok(())
+}
+
+#[cfg(h3_cuda)]
+#[test]
+#[ignore = "requires CUDA"]
+fn streamed_and_cached_projections_match() -> native::Result<()> {
+    let _device = crate::gpu::init();
+    let dir = crate::test_dir::TestDir::new();
+    let raw = dir.0.join("model.safetensors");
+    let packed = dir.0.join("model.h3");
+    let header = br#"{"transformer_blocks.0.test.weight":{"dtype":"BF16","shape":[32,8],"data_offsets":[0,512]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(header);
+    for i in 0..256 {
+        bytes.extend(crate::gpu::bf((i as f32).sin()).to_le_bytes());
+    }
+    std::fs::write(&raw, bytes)?;
+    convert(&raw, &packed)?;
+    let x = Tensor::floats(&[1.; 16], 8);
+    let name = "transformer_blocks.0.test";
+    let mut reference = None;
+    for file in [raw, packed] {
+        let w = Weights::open(&[file]);
+        w.cache_bytes.set(0);
+        let y = w.linear(&x, name).read();
+        let e = &w.entries["transformer_blocks.0.test.weight"];
+        assert!(e.packed.get().is_none());
+        if e.q8 {
+            let size = 8 * 36;
+            w.host_bytes.set(size);
+            assert_eq!(y, w.linear(&x, name).read());
+            assert_eq!(w.host_bytes.get(), 0);
+            assert_eq!(e.host.get().unwrap().len() * 2, size);
+            assert_eq!(y, w.linear(&x, name).read());
+            assert!(e.packed.get().is_none());
+        }
+        w.cache_bytes.set(8 * 36);
+        assert_eq!(y, w.linear(&x, name).read());
+        assert_eq!(w.cache_bytes.get(), 0);
+        assert!(e.packed.get().is_some());
+        assert_eq!(y, w.linear(&x, name).read());
+        if let Some(other) = reference {
+            assert_eq!(y, other);
+        }
+        reference = Some(y);
+    }
     Ok(())
 }

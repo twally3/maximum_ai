@@ -1,51 +1,93 @@
 //! Local MiniMax H3 video and stereo audio generation.
-use native::{
-    Result as NativeResult, invalid,
-    runtime::{Backend, ComputeConfig},
-};
+#[cfg(not(target_os = "linux"))]
+use native::runtime::{Backend, ComputeConfig};
+use native::{Result as NativeResult, invalid};
 use std::path::{Path, PathBuf};
-#[cfg(any(h3_metal, test))]
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq)]
+enum Backend {
+    Auto,
+    Cpu,
+    Metal,
+    Cuda,
+}
+
+#[cfg(target_os = "linux")]
+impl std::str::FromStr for Backend {
+    type Err = native::Error;
+    fn from_str(s: &str) -> NativeResult<Self> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "cuda" => Ok(Self::Cuda),
+            "metal" => Ok(Self::Metal),
+            "cpu" => Ok(Self::Cpu),
+            _ => Err(invalid("Expected auto or cuda on Linux")),
+        }
+    }
+}
+
+#[cfg(any(h3_metal, all(test, not(h3_cuda))))]
+mod budget;
+#[cfg(h3_cuda)]
+#[path = "cuda/budget.rs"]
 mod budget;
 pub mod releases;
-#[cfg(all(test, h3_metal))]
+#[cfg(all(test, any(h3_metal, h3_cuda)))]
 #[path = "../../native/src/test_dir.rs"]
 mod test_dir;
-#[cfg_attr(not(h3_metal), allow(dead_code))]
+#[cfg_attr(not(any(h3_metal, h3_cuda)), allow(dead_code))]
 mod types;
 use types::{Kind, Preset, Spec, Target};
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod adapter;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod audio;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod dit;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod encoder;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod gpu;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod image;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod math;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod media;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod model;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod pipeline;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod quant;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod tokenizer;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod video;
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 mod weights;
 
-#[cfg(h3_metal)]
+#[cfg(any(h3_metal, h3_cuda))]
 use pipeline::Pool;
 
-fn require_metal(backend: Backend) -> NativeResult<()> {
+#[cfg(target_os = "linux")]
+const PLATFORM_BACKEND: Backend = Backend::Cuda;
+#[cfg(not(target_os = "linux"))]
+const PLATFORM_BACKEND: Backend = Backend::Metal;
+
+#[cfg(target_os = "linux")]
+fn require_backend(backend: Backend) -> NativeResult<()> {
+    if !cfg!(h3_cuda) || !matches!(backend, Backend::Auto | Backend::Cuda) {
+        return Err(invalid(
+            "MiniMax H3 on Linux requires --features cuda and --backend auto or cuda",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn require_backend(backend: Backend) -> NativeResult<()> {
     let compute = ComputeConfig {
         backend,
         ..Default::default()
@@ -62,14 +104,14 @@ fn require_metal(backend: Backend) -> NativeResult<()> {
 /// Prepare the small subset used by the tokenizer, audio, block and adapter tests.
 /// Downloads are sequential. This does not run the video pipeline.
 pub fn prepare_checks(local_files_only: bool) -> NativeResult<()> {
-    require_metal(Backend::Metal)?;
-    #[cfg(h3_metal)]
+    require_backend(PLATFORM_BACKEND)?;
+    #[cfg(any(h3_metal, h3_cuda))]
     {
         let _pool = Pool::new();
         let _guard = gpu::try_init()?;
         model::prepare_checks(local_files_only)
     }
-    #[cfg(not(h3_metal))]
+    #[cfg(not(any(h3_metal, h3_cuda)))]
     {
         let _ = local_files_only;
         unreachable!()
@@ -78,21 +120,21 @@ pub fn prepare_checks(local_files_only: bool) -> NativeResult<()> {
 
 /// Convert a pinned H3 text or transformer shard without changing the input.
 pub fn pack(input: &Path, output: &Path) -> NativeResult<()> {
-    require_metal(Backend::Metal)?;
-    #[cfg(h3_metal)]
+    require_backend(PLATFORM_BACKEND)?;
+    #[cfg(any(h3_metal, h3_cuda))]
     {
         let _pool = Pool::new();
         let _guard = gpu::try_init()?;
         model::pack(input, output)
     }
-    #[cfg(not(h3_metal))]
+    #[cfg(not(any(h3_metal, h3_cuda)))]
     {
         let _ = (input, output);
         unreachable!()
     }
 }
 
-#[cfg_attr(not(h3_metal), allow(dead_code))]
+#[cfg_attr(not(any(h3_metal, h3_cuda)), allow(dead_code))]
 pub struct Request {
     root: PathBuf,
     backend: Backend,
@@ -106,6 +148,8 @@ pub struct Request {
     target: Target,
     edge: usize,
     seed: u64,
+    #[cfg(h3_cuda)]
+    extra_seeds: Vec<u64>,
     reference: bool,
     cache_threshold: f64,
     adapter: Option<Spec>,
@@ -126,7 +170,13 @@ impl Request {
         let mut local_files_only = false;
         let mut download_only = false;
         let mut dry_run = false;
-        let mut output = PathBuf::from("outputs/minimax_h3.mp4");
+        let mut output = PathBuf::from(if cfg!(h3_cuda) {
+            "outputs/minimax_h3.avi"
+        } else {
+            "outputs/minimax_h3.mp4"
+        });
+        #[cfg(h3_cuda)]
+        let mut extra_seeds = vec![];
         let mut prompt = String::new();
         let mut refs = vec![];
         let mut cache_threshold = 0.;
@@ -204,12 +254,35 @@ impl Request {
                 }
                 "--ref-edge" => edge = number()?,
                 "--seed" => seed = number()? as u64,
+                #[cfg(h3_cuda)]
+                "--also-seed" if mode == "t2va" => extra_seeds.push(number()? as u64),
                 "--first" if mode == "fl2va" => refs.push((Kind::First, val.into())),
                 "--last" if mode == "fl2va" => refs.push((Kind::Last, val.into())),
                 "--image" if reference => refs.push((Kind::Image, val.into())),
                 "--video" if reference => refs.push((Kind::Video, val.into())),
                 "--audio" if reference => refs.push((Kind::Audio, val.into())),
                 _ => return Err(format!("Unknown option {key} for {mode}")),
+            }
+        }
+        #[cfg(h3_cuda)]
+        if !download_only
+            && !dry_run
+            && output
+                .extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("avi"))
+        {
+            return Err(
+                "CUDA output requires an .avi path (uncompressed video and stereo PCM)".into(),
+            );
+        }
+        #[cfg(h3_cuda)]
+        if !extra_seeds.is_empty() {
+            if download_only {
+                return Err("--also-seed requires generation or --dry-run".into());
+            }
+            let mut seen = std::collections::HashSet::from([seed]);
+            if extra_seeds.iter().any(|s| !seen.insert(*s)) {
+                return Err("Each requested seed must be distinct".into());
             }
         }
         if dry_run && download_only {
@@ -277,6 +350,8 @@ impl Request {
             refs,
             target,
             seed,
+            #[cfg(h3_cuda)]
+            extra_seeds,
             edge,
             reference,
             cache_threshold,
@@ -286,6 +361,17 @@ impl Request {
             request.check_minimum()?;
         }
         Ok(request)
+    }
+
+    #[cfg(h3_cuda)]
+    fn outputs(&self) -> Vec<PathBuf> {
+        let mut paths = vec![self.output.clone()];
+        for seed in &self.extra_seeds {
+            let mut name = self.output.file_stem().unwrap_or_default().to_owned();
+            name.push(format!("-seed-{seed}.avi"));
+            paths.push(self.output.with_file_name(name));
+        }
+        paths
     }
 
     fn check_minimum(&self) -> Result<(), String> {
@@ -309,17 +395,17 @@ impl Request {
     }
 
     pub fn run(self) -> NativeResult<()> {
-        require_metal(self.backend)?;
-        #[cfg(h3_metal)]
+        require_backend(self.backend)?;
+        #[cfg(any(h3_metal, h3_cuda))]
         return pipeline::run(self);
-        #[cfg(not(h3_metal))]
+        #[cfg(not(any(h3_metal, h3_cuda)))]
         unreachable!()
     }
 }
 
-// Print reproducible component fingerprints with --nocapture. Metal
-// rounding can vary between devices, so compare them on the same Mac.
-#[cfg(all(test, h3_metal))]
+// Print reproducible component fingerprints with --nocapture.
+// Rounding can vary between devices, so compare them on the same GPU.
+#[cfg(all(test, any(h3_metal, h3_cuda)))]
 fn report_digest(label: &str, bytes: impl Iterator<Item = u8>) {
     let dir = test_dir::TestDir::new();
     let path = dir.0.join("result");
@@ -340,6 +426,34 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
     }
+    #[cfg(h3_cuda)]
+    #[test]
+    fn independent_cuda_seed_outputs() {
+        let r = parse_args(
+            "t2va --prompt pan --also-seed 91 --seed 2 --also-seed 0 --output clips/train.v1.avi",
+        )
+        .unwrap();
+        assert_eq!(r.seed, 2);
+        assert_eq!(r.extra_seeds, [91, 0]);
+        assert_eq!(
+            r.outputs(),
+            [
+                "clips/train.v1.avi",
+                "clips/train.v1-seed-91.avi",
+                "clips/train.v1-seed-0.avi"
+            ]
+            .map(PathBuf::from)
+        );
+        for args in [
+            "t2va --also-seed 42",
+            "t2va --also-seed 91 --also-seed 91",
+            "fl2va --first x --also-seed 91",
+            "t2va --download-only --also-seed 91",
+        ] {
+            assert!(parse_args(&format!("{args} --prompt pan")).is_err());
+        }
+    }
+
     #[test]
     fn generation_budget_uses_rounded_duration_and_conditioning() {
         let large = "--width 1344 --height 768 --max-tokens 65536";
@@ -446,10 +560,22 @@ mod tests {
         assert!(Request::parse(&[]).is_err());
         assert!(parse_args("t2va --prompt --local-files-only").is_err());
         assert!(parse_args("t2va --revision main --prompt pan").is_err());
-        assert!(require_metal(Backend::Cpu).is_err());
-        for backend in [Backend::Auto, Backend::Metal] {
-            assert_eq!(require_metal(backend).is_ok(), cfg!(h3_metal));
-        }
+        assert!(require_backend(Backend::Cpu).is_err());
+        assert_eq!(
+            require_backend(Backend::Auto).is_ok(),
+            cfg!(any(h3_metal, h3_cuda))
+        );
+        assert_eq!(require_backend(Backend::Metal).is_ok(), cfg!(h3_metal));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            require_backend(
+                parse_args("t2va --backend cuda --prompt pan")
+                    .unwrap()
+                    .backend
+            )
+            .is_ok(),
+            cfg!(h3_cuda)
+        );
     }
 
     #[test]

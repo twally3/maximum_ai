@@ -1,9 +1,270 @@
 # MiniMax H3
 
-Generate H.264 video at 24 fps with stereo AAC at 32 kHz. H3 accepts text
+Generate video at 24 fps with stereo sound at 32 kHz. H3 accepts text
 (T2VA), first or last frames (FL2VA), or ordered image, video and audio
-references (Ref2VA). Inference runs locally on Apple silicon with macOS 15+,
-Metal 3.2, MPSGraph and Accelerate. Use the workspace root for all commands.
+references (Ref2VA). The default Apple silicon build uses macOS 15+,
+Metal 3.2, MPSGraph and Accelerate and writes H.264/AAC MP4. Linux and
+WSL2 can opt into CUDA. Run these commands from the workspace root.
+
+## CUDA on Linux and WSL2
+
+Use a GPU with compute capability 8.0 or later and CUDA memory pool
+support. Install the NVIDIA driver and the CUDA Toolkit with `nvcc`,
+cuBLAS, nvJPEG and a compatible host C++ compiler. The tested setup used
+CUDA 12.8 on an RTX 4090. Put `nvcc` on PATH or set `CUDA_HOME` to the
+toolkit root. Make its `lib64` directory available to the dynamic loader.
+Checkpoint verification uses `/usr/bin/sha256sum` and downloading uses
+`/usr/bin/curl`. There are no new Cargo dependencies.
+
+Build just H3. The other projects still require macOS. The default CUDA
+target is `sm_80` with PTX for newer devices. Set `H3_CUDA_ARCH=sm_89` at
+build time to target the RTX 4090 specifically. The CUDA feature has no
+effect on the macOS build.
+
+```sh
+cargo build --release --offline --locked -p minimax_h3 --no-default-features --features cuda
+target/release/minimax_h3 t2va --backend cuda --dry-run --adapter turbo-4 \
+  --prompt 'Morning mist lifts from the lake as birds begin to sing.'
+```
+
+The dry run checks free VRAM, local references and the tokenizer if cached.
+For generation, omit `--dry-run`. Both `auto` and `cuda` select the NVIDIA
+device. Use `CUDA_VISIBLE_DEVICES` to select a specific GPU. As on macOS,
+the first generation can download many GiB of [checkpoints](#checkpoints).
+For example, with the full base and Turbo 4 cache already present, run
+
+```sh
+target/release/minimax_h3 t2va --backend cuda --local-files-only --adapter turbo-4 \
+  --prompt 'Morning mist lifts from the lake as birds begin to sing.' \
+  --output outputs/lake.avi
+```
+
+For several variations of the same text prompt, add one `--also-seed`
+per additional output. For example, `--seed 42 --also-seed 43 --also-seed 44`
+with `--output outputs/lake.avi` writes `lake.avi`, `lake-seed-43.avi` and
+`lake-seed-44.avi` in that directory. Each seed must be distinct. H3 checks
+all destination paths before starting. This option is specific to CUDA
+`t2va`.
+
+One invocation verifies the files once and keeps the prompt, adapter,
+modulation tables and cached projections for all seeds. Each seed has
+independent noise and residual state. H3 retains each result's video and
+audio latents in RAM until all seeds finish denoising, then releases the
+transformer and decodes one output at a time. At 864 × 480 and 124 frames,
+allow about 5.6 MiB of additional RAM per latent pair and 197 MiB of disk
+space per AVI. The cache ends when the process exits.
+
+All three modes share the sampler, Turbo 4/8 and PDD adapters, seeds,
+residual cache, Q8 format and checkpoint verification. Linux has a few
+platform-specific differences.
+
+- Use JPEG or uncompressed 24/32-bit BMP for stills, uncompressed 24 fps
+  DIB AVI with video first and optional PCM audio second for video, and
+  mono or stereo PCM16/float32 WAV for audio. Linux writes uncompressed
+  BGRA and stereo PCM16 to `outputs/minimax_h3.avi` by default. Allow
+  approximately `width × height × frames × 4` bytes for the file.
+- Supply NFC-normalized text. Linux uses the pinned Qwen splitting rules
+  with Rust Unicode predicates. Uncommon combining marks and some letter
+  categories may tokenize differently from macOS ICU.
+- BF16 matrix products use cuBLAS with FP32 accumulation. Attention keeps
+  64 queries per block and streams 32 keys at a time through Tensor Cores.
+  The sequence length does not require a quadratic score buffer. Fused
+  normalization kernels retain the intermediate BF16 rounding step.
+  Dense 128-wide heads mask the last partial key tile separately and skip
+  rescaling when every row in a warp retains its softmax maximum.
+- For rank-64 and rank-128 adapters, a Tensor Core kernel combines the
+  LoRA up projection and addition on eligible tiles. It accumulates in
+  FP32 and rounds the update to BF16 before scaling. Other shapes use
+  separate cuBLAS and addition operations. The feed-forward up projection
+  can apply SwiGLU in the same kernel, rounding both halves to BF16 before
+  the activation. In the joint blocks, a single warp can apply the adapter,
+  normalize and rotate each 128-wide query or key head. The attention
+  output and feed-forward down projections can apply the adapter and
+  gated residual together. These kernels preserve the separate operations'
+  BF16 rounding and reduction order. The feed-forward layers read
+  tiles of up to 8,192 rows in place and write each residual directly to
+  its output rows.
+- A separate CUDA stream uploads new tensors through two pinned host
+  buffers. Events let computation overlap transfers while protecting the
+  buffers from reuse. Three CPU workers read ahead in 16 MiB chunks.
+  Text and decoder reads use two chunks per worker. The transformer uses
+  two to sixteen per worker (96 to 768 MiB total), depending on available
+  RAM. Its readers start during adapter loading and continue into the
+  first pass. Later passes read only missing projections for active layers.
+- Checkpoint verification still runs before inference. The reader tries
+  aligned direct reads and falls back to buffered reads on filesystems
+  without direct I/O.
+- On systems with enough free device and host memory, short text prompts
+  can run on a separate CUDA stream while H3 builds the transformer
+  modulation tables. Reference inputs and prompts over 2,048 tokens
+  use sequential setup.
+- The automatic budget estimates device memory from free VRAM, schedule
+  length, adapters and residual caching. After setup, H3 caches as many
+  packed transformer projections as fit the remaining budget. H3 keeps
+  additional packed projections in host RAM for the duration of sampling,
+  up to 12 GiB or half the estimated available memory above 4 GiB,
+  whichever is smaller. Remaining matrices stream from the verified files.
+  Packed matrices from RAM or disk share two reusable device buffers.
+  A transfer can reuse a buffer once its previous matrix has expanded to
+  BF16, even while the matrix multiplication is still running.
+- For schedules with at least eight evaluations per seed, H3 can pin
+  part of the host cache in one allocation for direct GPU transfers. It
+  sizes this region to the expected overflow, up to the amount by which
+  the host budget exceeds 6 GiB (at most 6 GiB pinned). Shorter schedules
+  and failed pin requests use ordinary RAM with staged transfers. These
+  budgets are estimates. Large inputs, other GPU users and host memory
+  can still limit runs. The macOS pressure probes and split projections
+  apply only to Metal.
+- The decoder blends the overlapping spatial tiles and 22-frame windows
+  on the GPU and reads back BGRA pixels. For windows requiring over 1 GiB
+  of staging or when VRAM is limited, H3 assembles tiles on the CPU.
+
+### CUDA checks
+
+The first command needs the toolkit but no GPU, weights or network. The
+second runs synthetic GPU checks. The remaining commands prepare and test
+the same 9 GiB subset described under [Short checks](#short-checks).
+
+```sh
+cargo test --offline --locked -p minimax_h3 --no-default-features --features cuda
+cargo test --offline --locked -p minimax_h3 --no-default-features --features cuda --lib -- \
+  --ignored --test-threads=1 gpu:: quant:: low_rank_update residual_cache streamed_and_cached tiled_windows
+target/release/minimax_h3 prepare-checks
+cargo test --release --offline --locked -p minimax_h3 --no-default-features --features cuda -- \
+  --include-ignored --test-threads=1 --nocapture \
+  --skip released_adapters --skip condition_on_image --skip video:: --skip benchmark_cuda
+```
+
+The pinned first-block test passed the existing RMS tolerance on the
+RTX 4090. These are warm release medians over five synchronized passes.
+The [Metal baseline](../BASELINE.md#minimax-h3) used different hardware.
+Neither column measures a full render or includes loading and packing.
+
+| Tokens | CUDA 12.8, RTX 4090 | Metal, M3 Max |
+| ---: | ---: | ---: |
+| 128 | 2.45 ms | 13.33 ms |
+| 1,024 | 6.92 ms | 70.79 ms |
+| 6,144 | 38.95 ms | 453.91 ms |
+
+CUDA and Metal conversions can produce different Q8 digests. Keep each
+conversion with its verified receipt. The CUDA check also passed the
+three adapter fixtures and recovered 440 Hz and 660 Hz magnitudes of
+0.24786392 and 0.2457376.
+
+To profile one full 480p denoising block (15,500 joint tokens) with the
+first verified shard, run the following command. The per-operation profile
+inserts synchronization points. The five-pass median times the whole block
+without those extra waits.
+
+```sh
+H3_CUDA_PROFILE=1 cargo test --release --offline --locked -p minimax_h3 \
+  --no-default-features --features cuda --lib -- --ignored --nocapture benchmark_block
+```
+
+Set `H3_CUDA_PROFILE=turbo-4` or `H3_CUDA_PROFILE=turbo-8` to include the
+first block's 480p adapter factors. This requires the matching adapter
+file in the local model cache. The test uses the verified first shard
+and deterministic synthetic activations. Compare the printed SHA-256
+digests on the same device to check the full BF16 output after changes.
+The test excludes checkpoint loading, prompt encoding and host transfers
+for weights that would exceed the cache in a full 50-block run.
+
+On the RTX 4090, the medians over three invocations of five warm
+15,500-token evaluations each were as follows. The two builds used the
+same 480p adapters, FP32 accumulation and synthetic inputs.
+
+| Block 0 | Separate rotary and residual kernels | Fused CUDA kernels and register-cached normalization |
+| --- | ---: | ---: |
+| Turbo 4 | 125.37 ms | 124.04 ms |
+| Turbo 8 | 125.52 ms | 124.06 ms |
+
+The full output digests matched in every run. Each block saved about
+1.3–1.5 ms. First-pass loading and host transfers can have a much larger
+effect on total render time.
+
+To compare cuBLASLt algorithms for the 480p projection shapes on your GPU,
+build the optional diagnostic with the same CUDA Toolkit. Adjust the
+architecture for your GPU. No checkpoint files are needed.
+
+```sh
+mkdir -p outputs
+nvcc -std=c++17 -O3 -arch=sm_89 minimax_h3/scripts/tune.cu \
+  -lcublas -lcublasLt -o outputs/h3-tune
+outputs/h3-tune >outputs/h3-gemm.csv
+```
+
+The diagnostic compares each available candidate against the default
+cuBLAS operation using CUDA events and seven alternating measurements.
+It counts changed BF16 output words across the entire synthetic matrix.
+A best index of `-1` means the default won. The search does not override
+inference settings. Different reduction orders can change the generated
+clip even when an algorithm is faster on synthetic inputs.
+
+With the full text-to-video weights already cached, time the audio and
+video decoders in isolation using synthetic latents for a 124-frame clip.
+
+```sh
+cargo test --release --offline --locked -p minimax_h3 \
+  --no-default-features --features cuda --lib -- \
+  --ignored --test-threads=1 --nocapture benchmark_cuda
+```
+
+### CUDA 480p measurements
+
+The cache scheduling trials below preceded the rotary and residual
+fusions. Repeating both renders with those fusions gave the following
+results. Each AVI matched the corresponding earlier file byte for byte.
+
+| Preset | Warm median | Denoising | Generation excluding verification |
+| --- | ---: | ---: | ---: |
+| Turbo 4 | 6.32 s | 39.87 s | 66.33 s |
+| Turbo 8 | 6.33 s | 51.18 s | 87.39 s |
+
+Turbo 4 had a 13.90 s final step. Turbo 8 saved 0.63 s in denoising
+while spending 3.14 s longer on setup. Neither single render demonstrated
+a reduction in total generation time.
+
+#### Cache scheduling trials
+
+These single observations used the same 101-token prompt, seed 42,
+864 × 480, 120 requested frames (124 delivered), stereo audio and no
+approximate reuse. The machine ran WSL2 with 30 GiB guest memory,
+an RTX 4090, CUDA 12.8 and a release build targeting `sm_89`. Each
+render ran in a fresh process. Generation includes AVI export and
+excludes checkpoint verification. Storage performance varies across runs.
+
+| Preset | Generation | Setup | Denoising | Decode and export | Packed GPU / host |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Turbo 4 | 52.54 s | 13.28 s | 29.57 s | 9.69 s | 15.18 / 5.01 GiB |
+| Turbo 8 | 84.66 s | 23.06 s | 51.81 s | 9.79 s | 15.10 / 5.09 GiB |
+
+Setup includes prompt encoding, adapter loading, modulation tables, cache
+allocation and cleanup. It is the elapsed time to decoder start less the
+sum of the printed steps. The first pass loads packed projections. The
+warm median includes all later passes. The previous build used sequential
+setup, separate LoRA and SwiGLU kernels and individual device allocations
+for streamed projections.
+
+| Preset | First pass | Warm median | Previous warm median | Previous generation |
+| --- | ---: | ---: | ---: | ---: |
+| Turbo 4 | 10.44 s | 6.38 s | 6.50 s | 63.06 s |
+| Turbo 8 | 7.02 s | 6.40 s | 6.72 s | 92.89 s |
+
+Both AVIs matched their previous CUDA outputs byte for byte. Checkpoint
+preparation and verification took another 208.81 s and 184.11 s. These
+are individual runs. A separate Turbo 4 trial with the same staging
+strategy took 67.45 s with two slow passes. The Turbo 8 measurement used
+the single pinned allocation before adding the cutoff for shorter runs.
+
+The cutoff reflects the cost of allocating pinned memory on this machine.
+Pinning 4.93 GiB for Turbo 4 took about 16 s and raised generation time
+to 71.36 s. Pinning 5.09 GiB for Turbo 8 took about 9 s, and its seven
+warm passes all took 6.37–6.42 s. Costs can differ by host and driver.
+
+Two Turbo 4 clips with seeds 42 and 43 took 96.14 s together in a separate
+trial using the staged transfers. Both matched the results from rendering
+the same seeds in reverse order. This run used one checkpoint verification
+and shared the prompt, modulation and projection caches across both seeds.
 
 ## Short checks
 
@@ -370,7 +631,7 @@ cargo run --release --locked -p minimax_h3 -- ref2va --adapter pdd --download-on
 
 ## Generate
 
-The commands below assume the matching checkpoints are cached. Give each run
+The following macOS commands assume the matching checkpoints are cached. Give each run
 a new output filename. H3 creates missing parent directories.
 
 ```sh
@@ -434,7 +695,7 @@ joint token count. Without it the preview gives a lower bound and marks the
 result incomplete. A known budget violation returns a nonzero exit status.
 Do not combine `--dry-run` and `--download-only`.
 
-`--max-tokens auto` is the default. It uses the
+On macOS, `--max-tokens auto` is the default. It uses the
 [H3 memory estimate](../BASELINE.md#h3-token-budget-calibration) and leaves
 the greater of 4 GiB and one eighth of physical RAM for other workloads.
 If the 28 GiB minimum estimate cannot fit with that reserve, automatic
@@ -462,7 +723,7 @@ is shown separately because it covers GPU resources only.
 
 ### Runtime controls
 
-- `--backend auto` and `--backend metal` both require Metal. A build without
+- On macOS, `--backend auto` and `--backend metal` both require Metal. A build without
   the default `metal` feature can parse options and run offline policy tests.
 - The two axes and `--ref-edge` must be multiples of 32. The canvas limit is
   1344×768 by area. Requests accept 22–345 frames, 2–101 schedule points,

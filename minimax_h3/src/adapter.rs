@@ -13,11 +13,109 @@ pub struct Delta {
     up: Tensor,
     scale: f32,
 }
+#[cfg(h3_cuda)]
+pub(crate) enum Finish<'a> {
+    Gate(&'a Tensor),
+    Rotary {
+        norm: &'a Tensor,
+        phases: &'a Tensor,
+    },
+    Residual {
+        skip: &'a Tensor,
+        table: &'a Tensor,
+        rows: &'a Tensor,
+        start: usize,
+        stride: usize,
+        dest: &'a Tensor,
+    },
+}
 impl Delta {
+    #[cfg(h3_cuda)]
+    pub(crate) fn fused(&self, x: &Tensor, out: &Tensor, finish: Finish<'_>) -> bool {
+        let rank = self.down.n;
+        let width = if matches!(finish, Finish::Rotary { .. }) {
+            128
+        } else {
+            64
+        };
+        if !matches!(rank, 64 | 128) || !out.d.is_multiple_of(width) || out.n < 64 {
+            return false;
+        }
+        assert_eq!((x.n, rank, out.d), (out.n, self.up.d, self.up.n));
+        let low = x.linear(&self.down, None);
+        let mut args = vec![&low, &self.up, out];
+        let mut params = vec![out.n, out.d, self.scale.to_bits() as usize];
+        let kernels = match finish {
+            Finish::Gate(y) => {
+                assert_eq!((y.n, y.d), (out.n, out.d / 2));
+                args.push(y);
+                ["lora_gate64", "lora_gate128"]
+            }
+            Finish::Rotary { norm, phases } => {
+                assert_eq!((norm.n * norm.d, phases.n, phases.d), (128, out.n, 192));
+                args.extend([norm, phases]);
+                ["lora_rotary64", "lora_rotary128"]
+            }
+            Finish::Residual {
+                skip,
+                table,
+                rows,
+                start,
+                stride,
+                dest,
+            } => {
+                assert_eq!((skip.n, skip.d), (out.n, out.d));
+                assert_eq!((dest.n, dest.d), (out.n, out.d));
+                assert_eq!((rows.n, rows.d), (out.n, 2));
+                assert!(
+                    start + out.d <= table.n * table.d
+                        && start.is_multiple_of(2)
+                        && stride.is_multiple_of(2)
+                );
+                args.extend([skip, table, rows, dest]);
+                params.extend([start, stride]);
+                ["lora_residual64", "lora_residual128"]
+            }
+        };
+        gpu::run(
+            kernels[usize::from(rank == 128)],
+            &args,
+            &params,
+            out.n.div_ceil(64) * (out.d / width),
+            1,
+            128,
+        );
+        true
+    }
+    #[cfg(h3_cuda)]
+    pub fn gated(&self, x: &Tensor, out: &Tensor) -> Option<Tensor> {
+        assert!(out.d.is_multiple_of(2));
+        let y = Tensor::new(out.n, out.d / 2);
+        self.fused(x, out, Finish::Gate(&y)).then_some(y)
+    }
+
     pub fn apply(&self, x: &Tensor, out: &Tensor) {
         #[cfg(test)]
         let _timer = gpu::profile::section("LoRA updates");
-        let update = x.linear(&self.down, None).linear(&self.up, None);
+        let low = x.linear(&self.down, None);
+        #[cfg(h3_cuda)]
+        if matches!(low.d, 64 | 128) && out.d.is_multiple_of(64) && out.n >= 64 {
+            assert_eq!((low.n, low.d, out.d), (out.n, self.up.d, self.up.n));
+            gpu::run(
+                if low.d == 64 {
+                    "lora_up64"
+                } else {
+                    "lora_up128"
+                },
+                &[&low, &self.up, out],
+                &[out.n, out.d, self.scale.to_bits() as usize],
+                out.n.div_ceil(64) * (out.d / 64),
+                1,
+                128,
+            );
+            return;
+        }
+        let update = low.linear(&self.up, None);
         assert_eq!((update.n, update.d), (out.n, out.d));
         let len = out.n * out.d;
         gpu::map(
@@ -30,6 +128,8 @@ impl Delta {
 }
 
 pub struct Sampling {
+    #[cfg(h3_cuda)]
+    pub modulation: Option<crate::dit::Modulation>,
     pub cache_threshold: f64,
     pub video_shift: f32,
     pub heads: Option<Vec<(Linear, Linear)>>,
@@ -81,7 +181,7 @@ impl Spec {
         self.preset == Preset::Turbo8 && self.file.contains("v1.2")
     }
 
-    fn load_factors(
+    pub(crate) fn load_factors(
         self,
         base: &mut Weights,
         file: &Weights,
@@ -110,6 +210,7 @@ impl Spec {
             };
             ("lora_A.default.weight", "lora_B.default.weight", alpha)
         };
+        let mut factors = Vec::new();
         let mut add = |key: String, rank: usize| -> Result<(), String> {
             let a = format!("{key}.{down}");
             let b = format!("{key}.{up}");
@@ -129,14 +230,7 @@ impl Spec {
             if !alpha.is_finite() || alpha <= 0. {
                 return Err(format!("Invalid alpha for {key}"));
             }
-            base.deltas.insert(
-                key,
-                Delta {
-                    down: file.get(&a).clone(),
-                    up: file.get(&b).clone(),
-                    scale: alpha / rank as f32,
-                },
-            );
+            factors.push((key, a, b, alpha / rank as f32));
             Ok(())
         };
         for i in blocks {
@@ -164,6 +258,22 @@ impl Spec {
         }
         if per_layer {
             add("norm_out.linear".into(), 16)?;
+        }
+        #[cfg(h3_cuda)]
+        file.prefetch(
+            factors
+                .iter()
+                .flat_map(|(_, a, b, _)| [a.clone(), b.clone()]),
+        );
+        for (key, a, b, scale) in factors {
+            base.deltas.insert(
+                key,
+                Delta {
+                    down: file.get(&a).clone(),
+                    up: file.get(&b).clone(),
+                    scale,
+                },
+            );
         }
         Ok(())
     }
@@ -196,6 +306,8 @@ impl Sampling {
         cache_threshold: f64,
     ) -> Result<Self, String> {
         let mut sampling = Self {
+            #[cfg(h3_cuda)]
+            modulation: None,
             cache_threshold,
             video_shift: 12.,
             heads: None,
@@ -254,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Metal"]
+    #[ignore = "requires a GPU"]
     fn low_rank_update() {
         let _pool = crate::Pool::new();
         let _dev = gpu::init();
@@ -273,8 +385,135 @@ mod tests {
         gpu::trim();
     }
 
+    #[cfg(h3_cuda)]
     #[test]
-    #[ignore = "requires Metal and the prepare-checks subset"]
+    #[ignore = "requires CUDA"]
+    fn fused_low_rank_update_preserves_rotary_and_residual_words() {
+        let _guard = gpu::init();
+        // Three heads and a partial final warp exercise row and head boundaries.
+        let (n, d) = (139, 384);
+        let data = |n, d, seed| {
+            Tensor::upload(n, d, |v| {
+                for (i, w) in v.iter_mut().enumerate() {
+                    *w = bf(((i * 17 + i / 19 + seed) % 251) as f32 / 123. - 1.);
+                }
+            })
+        };
+        let x = data(n, 256, 1usize);
+        let norm = data(1, 128, 2);
+        let phases = Tensor::phases(n, 96, |i, j| (i + j) as f32 * 0.03125);
+        let skip = data(n, d, 3);
+        let table = data(12, 6 * d, 4);
+        let rows = Tensor::limits(&(0..n + 1).map(|i| i % 12).collect::<Vec<_>>()).rows(1, n);
+        for (rank, scale) in [(64, 1.), (128, 0.0625), (128, 0.37)] {
+            let delta = Delta {
+                down: data(rank, 256, 5),
+                up: data(d, rank, 6),
+                scale,
+            };
+            let updated = data(n, d, 7);
+            delta.apply(&x, &updated);
+            let reference = updated.like();
+            gpu::run(
+                "head_rope128",
+                &[&updated, &norm, &phases, &reference],
+                &[n * 3, 3, n],
+                (n * 3).div_ceil(8),
+                1,
+                256,
+            );
+            let actual = data(n, d, 7);
+            assert!(delta.fused(
+                &x,
+                &actual,
+                Finish::Rotary {
+                    norm: &norm,
+                    phases: &phases
+                }
+            ));
+            assert!(
+                actual.read() == reference.read(),
+                "rotary rank {rank}, scale {scale}"
+            );
+            for start in [2 * d, 5 * d] {
+                gpu::map(
+                    "modulation",
+                    &[&updated, &skip, &table, &rows, &reference],
+                    &[n * d, d, start, 6 * d, 1],
+                    n * d,
+                );
+                let dest = Tensor::new(n + 1, d).rows(1, n);
+                assert!(delta.fused(
+                    &x,
+                    &data(n, d, 7),
+                    Finish::Residual {
+                        skip: &skip,
+                        table: &table,
+                        rows: &rows,
+                        start,
+                        stride: 6 * d,
+                        dest: &dest,
+                    }
+                ));
+                assert!(
+                    dest.read() == reference.read(),
+                    "residual rank {rank}, scale {scale}"
+                );
+            }
+        }
+    }
+
+    #[cfg(h3_cuda)]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn fused_low_rank_update_matches_cublas() {
+        let _guard = gpu::init();
+        let data = |n, d| {
+            Tensor::upload(n, d, |v| {
+                for (i, w) in v.iter_mut().enumerate() {
+                    *w = bf(((i * 53 + i / 7) % 251) as f32 / 123. - 1.);
+                }
+            })
+        };
+        for (rank, scale) in [(64, 1.), (128, 0.0625), (128, 0.37)] {
+            let x = data(139, 256);
+            let delta = Delta {
+                down: data(rank, 256),
+                up: data(320, rank),
+                scale,
+            };
+            let expected = data(139, 320);
+            let actual = data(139, 320);
+            let update = x.linear(&delta.down, None).linear(&delta.up, None);
+            let len = expected.n * expected.d;
+            gpu::map(
+                "add_lora",
+                &[&update, &expected],
+                &[len, scale.to_bits() as usize],
+                len,
+            );
+            let gate = delta.gated(&x, &actual).unwrap();
+            let reference = Tensor::new(expected.n, expected.d / 2);
+            gpu::map(
+                "packed_swiglu",
+                &[&expected, &reference],
+                &[len / 2, reference.d],
+                len / 2,
+            );
+            assert!(
+                gate.read() == reference.read(),
+                "gated rank {rank}, scale {scale}"
+            );
+            delta.apply(&x, &actual);
+            assert!(
+                actual.read() == expected.read(),
+                "rank {rank}, scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU and the prepare-checks subset"]
     fn first_block_adapters() -> native::Result<()> {
         use crate::model;
         let _pool = crate::Pool::new();
@@ -315,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Metal, both H3 transformers and all eight cached adapters"]
+    #[ignore = "requires a GPU, both H3 transformers and all eight cached adapters"]
     fn released_adapters() {
         let _pool = crate::Pool::new();
         let _dev = gpu::init();

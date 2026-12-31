@@ -9,6 +9,7 @@ description = "MiniMax H3 video and stereo audio generation on Apple silicon"
 [features]
 default = ["metal"]
 metal = ["native/metal"]
+cuda = []
 
 [dependencies]
 checkpoints.workspace = true

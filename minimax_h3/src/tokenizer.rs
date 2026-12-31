@@ -1,9 +1,14 @@
+#[cfg(h3_metal)]
 use native::icu::{Regex, normalize_nfc};
+#[cfg(h3_cuda)]
+#[path = "cuda/pieces.rs"]
+mod pieces;
 use std::{collections::HashMap, path::Path};
 
 pub struct Tokenizer {
     bytes: [usize; 256],
     merges: HashMap<(usize, usize), (usize, usize)>,
+    #[cfg(h3_metal)]
     regex: Regex,
     special: HashMap<String, usize>,
 }
@@ -15,6 +20,7 @@ pub struct Prompt {
 impl Tokenizer {
     pub fn load(file: &Path) -> native::Result<Self> {
         let root = native::json::read(file)?;
+        #[cfg(h3_metal)]
         let regex = Regex::new(
             root.get("pre_tokenizer")?.get("pretokenizers")?.array()?[0]
                 .get("pattern")?
@@ -56,13 +62,20 @@ impl Tokenizer {
         Ok(Self {
             bytes,
             merges,
+            #[cfg(h3_metal)]
             regex,
             special,
         })
     }
     fn part(&self, text: &str, out: &mut Vec<usize>) {
-        let text = normalize_nfc(text).unwrap();
-        for piece in self.regex.split_exact(&text).unwrap() {
+        #[cfg(h3_metal)]
+        let pieces = self
+            .regex
+            .split_exact(&normalize_nfc(text).unwrap())
+            .unwrap();
+        #[cfg(h3_cuda)]
+        let pieces = pieces::split(text);
+        for piece in pieces {
             let mut ids: Vec<_> = piece.bytes().map(|x| self.bytes[x as usize]).collect();
             while let Some((_, i, id)) = ids
                 .windows(2)

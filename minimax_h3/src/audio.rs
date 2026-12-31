@@ -319,3 +319,21 @@ fn tone() {
         assert!(peak(hz) > 0.03 && peak(hz) > peak(1100. - hz) * 3.);
     }
 }
+
+#[cfg(h3_cuda)]
+#[test]
+#[ignore = "requires CUDA and the H3 audio VAE"]
+fn benchmark_cuda_audio() {
+    let _guard = crate::gpu::init();
+    let dir = crate::model::vae(&crate::model::cached(), "audio_vae").unwrap();
+    let mut rng = crate::math::Noise(42);
+    let data: Vec<_> = (0..207 * 64).map(|_| rng.normal()).collect();
+    let start = std::time::Instant::now();
+    let samples = decode(&dir, &data);
+    eprintln!("Audio decode {:.3}s", start.elapsed().as_secs_f64());
+    assert_eq!(samples.len(), 207 * 800 * 2);
+    crate::report_digest(
+        "cuda-audio.f32",
+        samples.into_iter().flat_map(f32::to_le_bytes),
+    );
+}

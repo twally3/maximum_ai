@@ -1,6 +1,8 @@
 //! Single-stream video, audio and Qwen conditioning transformer.
+#[cfg(any(test, h3_metal))]
+use crate::gpu::fp;
 use crate::{
-    gpu::{self, Tensor, fp},
+    gpu::{self, Tensor},
     math::{Linear, Noise},
     weights::Weights,
 };
@@ -130,17 +132,28 @@ fn project_input(dest: &mut Tensor, start: usize, data: &[f32], proj: &Linear) -
     let width = proj.input_dim();
     let count = data.len() / width;
     assert_eq!(count * width, data.len());
-    let d = dest.d;
-    let output = dest.rows_mut(start, count);
-    let mut scratch = vec![0.; count.min(PROJECTION_TILE_ROWS) * d];
+    #[cfg(h3_cuda)]
     for tile in projection_tiles(0..count) {
-        let values = &mut scratch[..tile.len() * d];
-        proj.apply_into(&data[tile.start * width..tile.end * width], values);
-        for (word, &v) in output[tile.start * d..tile.end * d]
-            .iter_mut()
-            .zip(values.iter())
-        {
-            *word = gpu::bf(v);
+        dest.project_input(
+            start + tile.start,
+            &data[tile.start * width..tile.end * width],
+            proj,
+        );
+    }
+    #[cfg(h3_metal)]
+    {
+        let d = dest.d;
+        let output = dest.rows_mut(start, count);
+        let mut scratch = vec![0.; count.min(PROJECTION_TILE_ROWS) * d];
+        for tile in projection_tiles(0..count) {
+            let values = &mut scratch[..tile.len() * d];
+            proj.apply_into(&data[tile.start * width..tile.end * width], values);
+            for (word, &v) in output[tile.start * d..tile.end * d]
+                .iter_mut()
+                .zip(values.iter())
+            {
+                *word = gpu::bf(v);
+            }
         }
     }
     count
@@ -163,13 +176,14 @@ fn project_output(
         let tile = Tensor::new(range.len(), x.d);
         x.copy_to(range.start, &tile, 0, tile.n);
         let normalized = tile.rms_h3(norm);
-        let values: Vec<_> = modulation
-            .apply(&normalized, None, 0)
-            .read()
-            .into_iter()
-            .map(fp)
-            .collect();
-        consume(&proj.apply(&values));
+        let modulated = modulation.apply(&normalized, None, 0);
+        #[cfg(h3_cuda)]
+        consume(&modulated.project_output(proj));
+        #[cfg(h3_metal)]
+        {
+            let values: Vec<_> = modulated.read().into_iter().map(fp).collect();
+            consume(&proj.apply(&values));
+        }
     }
 }
 
@@ -208,18 +222,52 @@ pub struct Mod<'a> {
 impl Mod<'_> {
     fn apply(&self, x: &Tensor, res: Option<&Tensor>, offset: usize) -> Tensor {
         let y = x.like();
+        self.apply_into(x, res, offset, &y);
+        y
+    }
+    fn apply_into(&self, x: &Tensor, res: Option<&Tensor>, offset: usize, y: &Tensor) {
+        assert_eq!((x.n, x.d), (y.n, y.d));
         let len = x.n * x.d;
         let start = self.base + offset * x.d;
         assert!(start + x.d * (if res.is_some() { 1 } else { 2 }) <= self.table.n * self.table.d);
         gpu::map(
             "modulation",
-            &[x, res.unwrap_or(x), self.table, self.rows, &y],
+            &[x, res.unwrap_or(x), self.table, self.rows, y],
             &[len, x.d, start, self.stride, res.is_some() as usize],
             len,
         );
-        y
     }
 }
+#[cfg(h3_cuda)]
+fn residual_projection<'a>(
+    w: &'a Weights,
+    key: &str,
+) -> impl Fn(&Tensor, &Tensor, &Mod<'_>, usize, &Tensor) + use<'a> {
+    let base = w.base_projection(key);
+    let delta = w.deltas.get(key);
+    move |input, skip, m, offset, dest| {
+        let out = base(input);
+        if let Some(d) = delta {
+            if d.fused(
+                input,
+                &out,
+                crate::adapter::Finish::Residual {
+                    skip,
+                    table: m.table,
+                    rows: m.rows,
+                    start: m.base + offset * out.d,
+                    stride: m.stride,
+                    dest,
+                },
+            ) {
+                return;
+            }
+            d.apply(input, &out);
+        }
+        m.apply_into(&out, Some(skip), offset, dest);
+    }
+}
+
 // The text refiner shares the attention/MLP core. Decoder blocks replace
 // learned Q/K weights with unit RMSNorm and use static residual scales.
 pub struct Decoder<'a> {
@@ -239,7 +287,26 @@ pub fn block(
     let weight = |key: &str| w.get(&format!("{name}.{key}.weight"));
     let project = |x: &Tensor, key: &str| w.linear(x, &format!("{name}.{key}"));
     let norm = |x: &Tensor, i: usize| {
-        let z = x.rms_h3(weight(&format!("norm{i}")));
+        let scale = weight(&format!("norm{i}"));
+        #[cfg(h3_cuda)]
+        if let Some(m) = &ada {
+            let out = x.like();
+            assert_eq!(x.d, 5376);
+            assert_eq!(m.rows.n, x.n);
+            assert_eq!(scale.n * scale.d, x.d);
+            let start = m.base + 3 * (i - 1) * x.d;
+            assert!(start + 2 * x.d <= m.table.n * m.table.d);
+            gpu::run(
+                "adaptive_norm",
+                &[x, scale, m.table, m.rows, &out],
+                &[x.n, x.d, start, m.stride],
+                x.n.div_ceil(8),
+                1,
+                256,
+            );
+            return out;
+        }
+        let z = x.rms_h3(scale);
         if let Some(m) = &ada {
             m.apply(&z, None, 3 * (i - 1))
         } else {
@@ -269,11 +336,54 @@ pub fn block(
         let z = norm(x, 1);
         let d = if decoder.is_some() { 64 } else { 128 };
         let qk = |key: &str| {
+            #[cfg(h3_metal)]
             let r = project(&z, &format!("attn.to_{key}"));
+            #[cfg(h3_cuda)]
+            let projection = format!("{name}.attn.to_{key}");
+            #[cfg(h3_cuda)]
+            let r = w.base_projection(&projection)(&z);
             let scale = decoder
                 .as_ref()
                 .map(|decoder| decoder.unit)
                 .unwrap_or_else(|| weight(&format!("attn.norm_{key}")));
+            #[cfg(h3_cuda)]
+            if let Some(delta) = w.deltas.get(&projection) {
+                if let Some(phases) = cs
+                    && d == 128
+                    && phases.n == r.n
+                    && delta.fused(
+                        &z,
+                        &r,
+                        crate::adapter::Finish::Rotary {
+                            norm: scale,
+                            phases,
+                        },
+                    )
+                {
+                    return r;
+                }
+                delta.apply(&z, &r);
+            }
+            #[cfg(h3_cuda)]
+            if let Some(cs) = cs {
+                let out = r.like();
+                assert!(r.n.is_multiple_of(cs.n) && r.d.is_multiple_of(d));
+                assert_eq!((scale.n * scale.d, cs.d), (d, 3 * d / 2));
+                let heads = r.n * (r.d / d);
+                gpu::run(
+                    if d == 64 {
+                        "head_rope64"
+                    } else {
+                        "head_rope128"
+                    },
+                    &[&r, scale, cs, &out],
+                    &[heads, r.d / d, cs.n],
+                    heads.div_ceil(8),
+                    1,
+                    256,
+                );
+                return out;
+            }
             let r = r.view(d).rms_h3(scale).view(r.d);
             if let Some(cs) = cs {
                 rotate(r, cs, d)
@@ -293,6 +403,15 @@ pub fn block(
         };
         #[cfg(test)]
         gpu::allocator::phase("Attention output and residual");
+        #[cfg(h3_cuda)]
+        if let Some(m) = &ada {
+            let y = x.like();
+            residual_projection(w, &format!("{name}.attn.to_out.0"))(&a, x, m, 2, &y);
+            y
+        } else {
+            skip(x, project(&a, "attn.to_out.0"), 1)
+        }
+        #[cfg(h3_metal)]
         skip(x, project(&a, "attn.to_out.0"), 1)
     };
     #[cfg(test)]
@@ -301,8 +420,35 @@ pub fn block(
     // Expand each Q8 matrix once per block, even for multiple row tiles.
     #[cfg(test)]
     gpu::allocator::phase("FFN weight expansion");
+    #[cfg(h3_cuda)]
+    let up = w.gated_projection(&format!("{name}.ff.net.0.proj"));
+    #[cfg(h3_metal)]
     let up = w.projection(&format!("{name}.ff.net.0.proj"));
+    #[cfg(h3_cuda)]
+    if let Some(m) = &ada {
+        // Keep the exact cuBLAS tile shapes. Read the normalized input in
+        // place and write each residual directly into its final rows.
+        let down = residual_projection(w, &format!("{name}.ff.net.2"));
+        let y = z.like();
+        for start in (0..z.n).step_by(8192) {
+            let count = 8192.min(z.n - start);
+            let rows = m.rows.rows(start, count);
+            let tile = Mod { rows: &rows, ..*m };
+            let part = up(&z.rows(start, count));
+            down(
+                &part,
+                &x.rows(start, count),
+                &tile,
+                5,
+                &y.rows(start, count),
+            );
+        }
+        return y;
+    }
     let down = w.projection(&format!("{name}.ff.net.2"));
+    #[cfg(h3_cuda)]
+    let ff = |z: &Tensor| down(&up(z));
+    #[cfg(h3_metal)]
     let ff = |z: &Tensor| {
         let a = up(z);
         let b = Tensor::new(a.n, a.d / 2);
@@ -425,17 +571,57 @@ impl ProjectionTrial {
     }
 }
 
+// Independent of the prompt, seed and conditioning. On CUDA the main
+// thread can build these while Qwen runs on its own stream.
+pub struct Modulation {
+    vs: Vec<f32>,
+    asig: Vec<f32>,
+    out_table: Tensor,
+    tables: Vec<Tensor>,
+}
+impl Modulation {
+    pub fn prepare(w: &Weights, target: &Target, video_shift: f32) -> Self {
+        let (vs, asig) = (
+            schedule(target.steps, video_shift),
+            schedule(target.steps, 3.),
+        );
+        let t = times(w, &vs, &asig);
+        let out_table = w.linear(&t, "norm_out.linear");
+        // Each AdaLN layer is 260M parameters. Evaluate all timesteps in a
+        // single pass, then retain only small immutable modulation tables.
+        let mut tables = vec![];
+        for i in 0..50 {
+            tables.push(w.linear(&t, &format!("transformer_blocks.{i}.adaln_proj.linear")));
+            gpu::submit();
+        }
+        Self {
+            vs,
+            asig,
+            out_table,
+            tables,
+        }
+    }
+}
+
+type Latents = (Vec<f32>, Vec<f32>);
+#[cfg(h3_metal)]
+type Generated = Latents;
+#[cfg(h3_cuda)]
+type Generated = Vec<Latents>;
+
 #[cfg_attr(test, allow(clippy::too_many_arguments))]
 pub fn generate(
-    w: &Weights,
+    #[cfg(h3_cuda)] w: &mut Weights,
+    #[cfg(h3_metal)] w: &Weights,
     text: Tensor,
     tags: &[usize],
     conditions: &[Condition],
     target: &Target,
-    rng: &mut Noise,
+    #[cfg(h3_metal)] rng: &mut Noise,
+    #[cfg(h3_cuda)] seeds: &mut [Noise],
     sampling: crate::adapter::Sampling,
-    #[cfg(test)] resident: Option<&memory::Resident>,
-) -> Result<(Vec<f32>, Vec<f32>), String> {
+    #[cfg(all(test, h3_metal))] resident: Option<&memory::Resident>,
+) -> Result<Generated, String> {
     let threshold = sampling.cache_threshold;
     let layout = Layout::new(target, tags, conditions);
     let n = layout.rows.len();
@@ -480,160 +666,209 @@ pub fn generate(
     assert_eq!(layout.audio, dst);
     drop(context);
     drop(text);
-    let (vs, asig) = (
-        schedule(target.steps, sampling.video_shift),
-        schedule(target.steps, 3.),
-    );
-    let t = times(w, &vs, &asig);
-    let out_table = w.linear(&t, "norm_out.linear");
-    // Each AdaLN layer is 260M parameters. Evaluate all timesteps in a
-    // single pass, then retain only small immutable modulation tables.
-    let mut tables = vec![];
-    for i in 0..50 {
-        tables.push(w.linear(&t, &format!("transformer_blocks.{i}.adaln_proj.linear")));
-        gpu::submit();
-    }
+    #[cfg(h3_cuda)]
+    let prepared = sampling.modulation;
+    #[cfg(h3_metal)]
+    let prepared: Option<Modulation> = None;
+    let Modulation {
+        vs,
+        asig,
+        out_table,
+        tables,
+    } = prepared.unwrap_or_else(|| Modulation::prepare(w, target, sampling.video_shift));
+    #[cfg(h3_cuda)]
+    w.release_setup();
     gpu::trim();
-    #[cfg(test)]
+    #[cfg(all(test, h3_metal))]
     if let Some(probe) = resident {
         probe.preload(w);
     }
-    let mut draw = |len| (0..len).map(|_| rng.normal()).collect::<Vec<_>>();
-    let mut video = draw((n - layout.video) * 96);
-    let mut audio = draw((layout.video - layout.audio) * 32);
-    let mut cache = ResidualCache::default();
-    let split = gpu::split_projections();
-    let mut trial = (split && n >= 2048 && threshold == 0. && target.steps >= 10)
-        .then(ProjectionTrial::default);
-    for step in 0..target.steps - 1 {
-        let now = Instant::now();
-        let mut x = Tensor::new(n, 5376);
-        prefix.copy_to(0, &x, 0, prefix.n);
-        for (start, data, proj) in [(layout.audio, &audio, &ai), (layout.video, &video, &vi)] {
-            project_input(&mut x, start, data, proj);
-        }
-        #[cfg(test)]
-        if let Some(probe) = resident {
-            probe.before_block(&x)?;
-        }
-        let layers = |mut x: Tensor, range: std::ops::Range<usize>| {
-            for i in range {
-                let table = &tables[i];
+    #[cfg(h3_cuda)]
+    let (device_limit, host_limit) = {
+        let device = crate::budget::weight_cache(n, threshold > 0. && target.steps > 6)?;
+        let host = if target.steps > 2 {
+            crate::budget::host_cache()
+        } else {
+            0
+        };
+        w.set_projection_budget(device, host, target.steps - 1);
+        (device, host)
+    };
+    // Reuse immutable inputs, modulation tables, projections and adapters.
+    // Each trajectory starts with independent noise and residual state.
+    let sample = |rng: &mut Noise| -> Result<Latents, String> {
+        let mut draw = |len| (0..len).map(|_| rng.normal()).collect::<Vec<_>>();
+        let mut video = draw((n - layout.video) * 96);
+        let mut audio = draw((layout.video - layout.audio) * 32);
+        let mut cache = ResidualCache::default();
+        let split = gpu::split_projections();
+        let mut trial = (split && n >= 2048 && threshold == 0. && target.steps >= 10)
+            .then(ProjectionTrial::default);
+        for step in 0..target.steps - 1 {
+            let now = Instant::now();
+            let mut x = Tensor::new(n, 5376);
+            prefix.copy_to(0, &x, 0, prefix.n);
+            for (start, data, proj) in [(layout.audio, &audio, &ai), (layout.video, &video, &vi)] {
+                project_input(&mut x, start, data, proj);
+            }
+            #[cfg(all(test, h3_metal))]
+            if let Some(probe) = resident {
+                probe.before_block(&x)?;
+            }
+            let layers = |mut x: Tensor, range: std::ops::Range<usize>| {
+                #[cfg(h3_cuda)]
+                if step != 0 {
+                    w.prefetch_missing(range.clone());
+                }
+                for i in range {
+                    let table = &tables[i];
+                    let m = Mod {
+                        table,
+                        rows: &rows,
+                        base: 4 * step * table.d,
+                        stride: 6 * x.d,
+                    };
+                    #[cfg(all(test, h3_metal))]
+                    let started = Instant::now();
+                    x = block(
+                        w,
+                        &x,
+                        &format!("transformer_blocks.{i}"),
+                        Some(&cs),
+                        Some(m),
+                        None,
+                    );
+                    gpu::submit();
+                    #[cfg(all(test, h3_metal))]
+                    if let Some(probe) = resident {
+                        probe.progress(i, started);
+                    }
+                }
+                x
+            };
+            // Keep the same weights, buffer pool and hidden state across the
+            // requested prefix. Stop before residual caching or output heads.
+            #[cfg(all(test, h3_metal))]
+            if let Some(probe) = resident
+                && let Some(count) = probe.live_blocks()
+            {
+                for i in 0..count {
+                    let begin = Instant::now();
+                    x = layers(x, i..i + 1);
+                    gpu::wait();
+                    eprintln!(
+                        "Block {i} completed in {:.3}s",
+                        begin.elapsed().as_secs_f64()
+                    );
+                    probe.check_output(i, &mut x);
+                }
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let first = layers(x, 0..1);
+            #[cfg(all(test, h3_metal))]
+            let mut first = first;
+            #[cfg(all(test, h3_metal))]
+            if let Some(probe) = resident
+                && !probe.continue_pass(&mut first)
+            {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let (middle, reused) =
+                cache.middle(first, &layout, threshold, step, target.steps - 1, |x| {
+                    layers(x, 1..48)
+                });
+            let x = layers(middle, 48..50);
+            if (step == 0 || cfg!(h3_cuda)) && std::env::var_os("MEM").is_some() {
+                gpu::log_memory();
+            }
+            let head = |range, idx: usize, proj: &Linear, state: &mut [f32], sigmas: &[f32]| {
                 let m = Mod {
-                    table,
+                    table: &out_table,
                     rows: &rows,
-                    base: 4 * step * table.d,
-                    stride: 6 * x.d,
+                    base: (4 * step + idx) * out_table.d,
+                    stride: 0,
                 };
-                #[cfg(test)]
-                let started = Instant::now();
-                x = block(
-                    w,
+                let mut offset = 0;
+                project_output(
                     &x,
-                    &format!("transformer_blocks.{i}"),
-                    Some(&cs),
-                    Some(m),
-                    None,
+                    range,
+                    w.get("norm_out.norm.weight"),
+                    &m,
+                    proj,
+                    |velocity| {
+                        let end = offset + velocity.len();
+                        update(&mut state[offset..end], velocity, sigmas);
+                        offset = end;
+                    },
                 );
-                gpu::submit();
-                #[cfg(test)]
-                if let Some(probe) = resident {
-                    probe.progress(i, started);
+                assert_eq!(offset, state.len());
+            };
+            let (vo, ao) = &output[if output.len() == 1 { 0 } else { step }];
+            head(layout.video..n, 0, vo, &mut video, &vs[step..]);
+            head(layout.audio..layout.video, 1, ao, &mut audio, &asig[step..]);
+            let elapsed = now.elapsed().as_secs_f64();
+            #[cfg(h3_cuda)]
+            if step == 0 {
+                let gib = (1u64 << 30) as f64;
+                eprintln!(
+                    "CUDA packed projections: {:.2} GiB on GPU, {:.2} GiB in host RAM",
+                    (device_limit - w.cache_bytes.get()) as f64 / gib,
+                    (host_limit - w.host_bytes.get()) as f64 / gib
+                );
+            }
+            eprintln!(
+                "Step {}/{}  {:.2}s{}",
+                step + 1,
+                target.steps - 1,
+                elapsed,
+                if reused { " (cached)" } else { "" }
+            );
+            #[cfg(all(test, h3_metal))]
+            if resident.is_some() {
+                break;
+            }
+            if let Some(benchmark) = &mut trial {
+                let use_split = benchmark.record(step, elapsed);
+                gpu::set_split_projections(use_split);
+                if step == 4 {
+                    eprintln!(
+                        "Projections: Metal {:.2}s/step, split {:.2}s/step, continuing with {}",
+                        benchmark.metal / 2.,
+                        benchmark.split / 2.,
+                        if use_split { "split" } else { "Metal" }
+                    );
+                    trial = None;
                 }
             }
-            x
-        };
-        // Keep the same weights, buffer pool and hidden state across the
-        // requested prefix. Stop before residual caching or output heads.
-        #[cfg(test)]
-        if let Some(probe) = resident
-            && let Some(count) = probe.live_blocks()
-        {
-            for i in 0..count {
-                let begin = Instant::now();
-                x = layers(x, i..i + 1);
-                gpu::wait();
-                eprintln!(
-                    "Block {i} completed in {:.3}s",
-                    begin.elapsed().as_secs_f64()
-                );
-                probe.check_output(i, &mut x);
+        }
+        gpu::set_split_projections(split);
+        Ok((video, audio))
+    };
+    #[cfg(h3_metal)]
+    return sample(rng);
+    #[cfg(h3_cuda)]
+    {
+        let count = seeds.len();
+        let mut outputs = Vec::with_capacity(count);
+        for (i, rng) in seeds.iter_mut().enumerate() {
+            if i != 0 {
+                w.prefetch_missing(0..50);
             }
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let first = layers(x, 0..1);
-        #[cfg(test)]
-        let mut first = first;
-        #[cfg(test)]
-        if let Some(probe) = resident
-            && !probe.continue_pass(&mut first)
-        {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let (middle, reused) =
-            cache.middle(first, &layout, threshold, step, target.steps - 1, |x| {
-                layers(x, 1..48)
-            });
-        let x = layers(middle, 48..50);
-        if step == 0 && std::env::var_os("MEM").is_some() {
-            gpu::log_memory();
-        }
-        let head = |range, idx: usize, proj: &Linear, state: &mut [f32], sigmas: &[f32]| {
-            let m = Mod {
-                table: &out_table,
-                rows: &rows,
-                base: (4 * step + idx) * out_table.d,
-                stride: 0,
-            };
-            let mut offset = 0;
-            project_output(
-                &x,
-                range,
-                w.get("norm_out.norm.weight"),
-                &m,
-                proj,
-                |velocity| {
-                    let end = offset + velocity.len();
-                    update(&mut state[offset..end], velocity, sigmas);
-                    offset = end;
-                },
-            );
-            assert_eq!(offset, state.len());
-        };
-        let (vo, ao) = &output[if output.len() == 1 { 0 } else { step }];
-        head(layout.video..n, 0, vo, &mut video, &vs[step..]);
-        head(layout.audio..layout.video, 1, ao, &mut audio, &asig[step..]);
-        let elapsed = now.elapsed().as_secs_f64();
-        eprintln!(
-            "Step {}/{}  {:.2}s{}",
-            step + 1,
-            target.steps - 1,
-            elapsed,
-            if reused { " (cached)" } else { "" }
-        );
-        #[cfg(test)]
-        if resident.is_some() {
-            break;
-        }
-        if let Some(benchmark) = &mut trial {
-            let use_split = benchmark.record(step, elapsed);
-            gpu::set_split_projections(use_split);
-            if step == 4 {
+            let seed = rng.0;
+            let started = Instant::now();
+            outputs.push(sample(rng)?);
+            if count > 1 {
                 eprintln!(
-                    "Projections: Metal {:.2}s/step, split {:.2}s/step, continuing with {}",
-                    benchmark.metal / 2.,
-                    benchmark.split / 2.,
-                    if use_split { "split" } else { "Metal" }
+                    "Seed {seed} denoised in {:.2}s",
+                    started.elapsed().as_secs_f32()
                 );
-                trial = None;
             }
         }
+        Ok(outputs)
     }
-    gpu::set_split_projections(split);
-    Ok((video, audio))
 }
 
-#[cfg(test)]
+#[cfg(all(test, h3_metal))]
 mod memory;
 
 #[cfg(test)]
@@ -654,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Metal"]
+    #[ignore = "requires a GPU"]
     fn residual_cache() {
         let _guard = gpu::init();
         let layout = Layout {
@@ -772,18 +1007,40 @@ mod tests {
         assert_eq!(l.positions[l.video][0], 43.);
     }
     #[test]
-    #[ignore = "Metal benchmark using the first H3 weight shard"]
+    #[ignore = "GPU benchmark using the first H3 weight shard"]
     fn benchmark_block() {
         let _pool = crate::Pool::new();
         let _guard = gpu::init();
         let w = Weights::open(&[crate::model::first_block().unwrap()]);
+        #[cfg(h3_cuda)]
+        let w = {
+            let mut w = w;
+            let preset = match std::env::var("H3_CUDA_PROFILE").as_deref() {
+                Ok("turbo-4") => Some(crate::Preset::Turbo4),
+                Ok("turbo-8") => Some(crate::Preset::Turbo8),
+                _ => None,
+            };
+            if let Some(preset) = preset {
+                let spec = preset.select(false, 864 * 480);
+                let cache = checkpoints::Cache::workspace(true).unwrap();
+                let path = crate::model::adapter(&cache, None, spec).unwrap();
+                spec.load_factors(&mut w, &Weights::adapter(&path), 0..1)
+                    .unwrap();
+                eprintln!("Block 0 with {}", spec.file);
+            }
+            w
+        };
         let t = times(&w, &[0.9, 0.], [0.65, 0.].as_slice());
         let table = w.linear(&t, "transformer_blocks.0.adaln_proj.linear");
+        #[cfg(h3_cuda)]
+        let profile = std::env::var_os("H3_CUDA_PROFILE").is_some();
         let lengths: &[usize] = if std::env::var_os("H3_RESOLUTION_BENCH").is_some() {
             &[2676, 5784, 19326, 37752]
         } else {
             &[128, 1024, 6144]
         };
+        #[cfg(h3_cuda)]
+        let lengths = if profile { &[15500][..] } else { lengths };
         for &n in lengths {
             let x = Tensor::upload(n, 5376, |s| {
                 for (i, v) in s.iter_mut().enumerate() {
@@ -810,6 +1067,10 @@ mod tests {
                 )
             };
             let result = eval().read();
+            #[cfg(h3_cuda)]
+            if profile {
+                gpu::profile::run(eval);
+            }
             assert!(result.iter().all(|&v| fp(v).is_finite()));
             if n >= 2048 && gpu::set_split_projections(false) {
                 let reference = eval().read();
@@ -851,6 +1112,13 @@ mod tests {
             }
             elapsed.sort_by(f64::total_cmp);
             eprintln!("{n} tokens: {:.2} ms median {elapsed:?}", elapsed[2]);
+            #[cfg(h3_cuda)]
+            if profile {
+                crate::report_digest(
+                    "block-0.bf16",
+                    result.iter().copied().flat_map(u16::to_le_bytes),
+                );
+            }
             gpu::trim();
         }
     }

@@ -5,18 +5,33 @@ use crate::{
     weights::Weights,
 };
 use native::{Result, invalid};
-use std::{ffi::c_void, time::Instant};
+use std::time::Instant;
+#[cfg(h3_cuda)]
+pub(crate) struct Pool;
+#[cfg(h3_cuda)]
+impl Pool {
+    pub fn new() -> Self {
+        Self
+    }
+}
 
+#[cfg(h3_metal)]
+use std::ffi::c_void;
+
+#[cfg(h3_metal)]
 unsafe extern "C" {
     fn h3_pool_start() -> *mut c_void;
     fn h3_pool_end(p: *mut c_void);
 }
+#[cfg(h3_metal)]
 pub(crate) struct Pool(*mut c_void);
+#[cfg(h3_metal)]
 impl Pool {
     pub fn new() -> Self {
         Self(unsafe { h3_pool_start() })
     }
 }
+#[cfg(h3_metal)]
 impl Drop for Pool {
     fn drop(&mut self) {
         unsafe { h3_pool_end(self.0) }
@@ -34,14 +49,20 @@ pub fn run(mut r: Request) -> Result<()> {
         }
         Some(plan)
     };
+    #[cfg(h3_cuda)]
+    let outputs = r.outputs();
+    #[cfg(h3_metal)]
+    let outputs = [r.output.clone()];
     let target = &r.target;
     let mut refs = Vec::new();
     let mut reference_tokens = 0;
     if !r.download_only {
-        if !r.dry_run && r.output.exists() {
+        if !r.dry_run
+            && let Some(path) = outputs.iter().find(|p| p.exists())
+        {
             return Err(invalid(format!(
                 "Output already exists: {}",
-                r.output.display()
+                path.display()
             )));
         }
         if !r.dry_run {
@@ -142,9 +163,72 @@ pub fn run(mut r: Request) -> Result<()> {
         target.steps - 1
     );
     eprintln!("Encoding {} Qwen tokens", tags.len());
-    let text = encoder::encode(&Weights::open(&model.text), &prompt, &images);
-    gpu::trim();
-    eprintln!("Prompt encoded in {:.2}s", start.elapsed().as_secs_f32());
+    let load_transformer = |parallel: bool| -> Result<_> {
+        let mut weights = Weights::open(&model.transformer);
+        #[cfg(h3_cuda)]
+        weights.prefetch_transformer(parallel);
+        #[cfg(h3_metal)]
+        let _ = parallel;
+        let sampling = adapter::Sampling::load(
+            &mut weights,
+            model.adapter.as_ref().map(|(s, p)| (*s, p.as_path())),
+            r.cache_threshold,
+        )?;
+        Ok((weights, sampling))
+    };
+    let encode = || encoder::encode(&Weights::open(&model.text), &prompt, &images);
+    #[cfg(h3_cuda)]
+    let early = if refs.is_empty() && tags.len() <= 2048 && crate::budget::can_overlap(target.steps)
+    {
+        let guard = _guard.as_ref().unwrap();
+        // Queue the small adapter transfers before the two workers start
+        // competing for bandwidth with the much larger projection weights.
+        let (weights, mut sampling) = load_transformer(true)?;
+        eprintln!(
+            "Transformer opened at {:.2}s",
+            start.elapsed().as_secs_f32()
+        );
+        Some(std::thread::scope(|scope| -> Result<_> {
+            let worker = scope.spawn(|| -> Result<_> {
+                let _worker = guard.worker()?;
+                let text = encode();
+                let words = text.read();
+                eprintln!("Qwen finished at {:.2}s", start.elapsed().as_secs_f32());
+                Ok((text.n, text.d, words))
+            });
+            sampling.modulation = Some(dit::Modulation::prepare(
+                &weights,
+                target,
+                sampling.video_shift,
+            ));
+            gpu::trim();
+            eprintln!(
+                "Adapter and modulation ready at {:.2}s",
+                start.elapsed().as_secs_f32()
+            );
+            let (n, d, words) = worker
+                .join()
+                .map_err(|_| invalid("CUDA prompt worker failed"))??;
+            let text = gpu::Tensor::upload(n, d, |dst| dst.copy_from_slice(&words));
+            Ok((text, (weights, sampling)))
+        })?)
+    } else {
+        None
+    };
+    #[cfg(h3_metal)]
+    let early: Option<(gpu::Tensor, (Weights, adapter::Sampling))> = None;
+    let (text, prepared) = if let Some((text, prepared)) = early {
+        eprintln!(
+            "Prompt and parallel setup completed in {:.2}s",
+            start.elapsed().as_secs_f32()
+        );
+        (text, Some(prepared))
+    } else {
+        let text = encode();
+        gpu::trim();
+        eprintln!("Prompt encoded in {:.2}s", start.elapsed().as_secs_f32());
+        (text, None)
+    };
     let mut rng = math::Noise(r.seed);
     let mut conditions = vec![];
     for (i, reference) in refs.iter().enumerate() {
@@ -177,45 +261,60 @@ pub fn run(mut r: Request) -> Result<()> {
         });
     }
     drop(refs);
-    let mut weights = Weights::open(&model.transformer);
-    let sampling = adapter::Sampling::load(
+    let (weights, sampling) = match prepared {
+        Some(pair) => pair,
+        None => load_transformer(false)?,
+    };
+    #[cfg(h3_cuda)]
+    let mut weights = weights;
+    #[cfg(h3_cuda)]
+    let mut seeds = std::iter::once(rng)
+        .chain(r.extra_seeds.iter().copied().map(math::Noise))
+        .collect::<Vec<_>>();
+    let samples = dit::generate(
+        #[cfg(h3_cuda)]
         &mut weights,
-        model.adapter.as_ref().map(|(s, p)| (*s, p.as_path())),
-        r.cache_threshold,
-    )?;
-    let (z, a) = dit::generate(
+        #[cfg(h3_metal)]
         &weights,
         text,
         &tags,
         &conditions,
         target,
+        #[cfg(h3_cuda)]
+        &mut seeds,
+        #[cfg(h3_metal)]
         &mut rng,
         sampling,
-        #[cfg(test)]
+        #[cfg(all(test, h3_metal))]
         None,
     )?;
     drop(weights);
     gpu::trim();
-    eprintln!(
-        "Decoding video and audio at {:.2}s",
-        start.elapsed().as_secs_f32()
-    );
-    let (video, audio) = std::thread::scope(|scope| {
-        let task = scope.spawn(|| {
-            let _pool = Pool::new();
-            audio::decode(&model.audio, &a)
+    #[cfg(h3_metal)]
+    let samples = [samples];
+    assert_eq!(outputs.len(), samples.len());
+    for (path, (z, a)) in outputs.iter().zip(samples) {
+        eprintln!(
+            "Decoding video and audio at {:.2}s",
+            start.elapsed().as_secs_f32()
+        );
+        let (video, audio) = std::thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                let _pool = Pool::new();
+                audio::decode(&model.audio, &a)
+            });
+            (
+                video::decode(&model.video, &z, target),
+                task.join().unwrap(),
+            )
         });
-        (
-            video::decode(&model.video, &z, target),
-            task.join().unwrap(),
-        )
-    });
-    gpu::trim();
-    media::save(&r.output, target, &video, &audio)?;
-    eprintln!(
-        "Wrote {} in {:.2}s",
-        r.output.display(),
-        start.elapsed().as_secs_f32()
-    );
+        gpu::trim();
+        media::save(path, target, &video, &audio)?;
+        eprintln!(
+            "Wrote {} in {:.2}s",
+            path.display(),
+            start.elapsed().as_secs_f32()
+        );
+    }
     Ok(())
 }

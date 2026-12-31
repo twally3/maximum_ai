@@ -1,26 +1,37 @@
 #[cfg(test)]
+#[cfg_attr(h3_cuda, allow(dead_code))]
 pub(crate) mod allocator;
+#[cfg(h3_cuda)]
+mod cuda;
+#[cfg(h3_cuda)]
+pub(crate) use cuda::{HostArena, HostProjection};
 #[cfg(test)]
+#[cfg_attr(h3_cuda, allow(dead_code))]
 pub(crate) mod profile;
 
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    ffi::{CString, c_char, c_void},
+    ffi::{CString, c_void},
     rc::Rc,
 };
 type Id = *mut c_void;
 unsafe extern "C" {
-    fn h3_gpu_start(source: *const c_char) -> bool;
+    #[cfg(h3_metal)]
+    fn h3_gpu_start(source: *const std::ffi::c_char) -> bool;
     fn h3_gpu_submit(sync: bool) -> bool;
     fn h3_gpu_bytes() -> usize;
+    #[cfg(h3_metal)]
     fn h3_gpu_long_sdpa() -> bool;
+    #[cfg(h3_metal)]
     fn h3_gpu_split_projections() -> bool;
     fn h3_gpu_alloc(n: usize) -> Id;
+    #[cfg(h3_metal)]
     fn h3_gpu_ptr(b: Id) -> *mut u8;
     fn h3_release_obj(b: Id);
+    #[cfg(h3_metal)]
     fn h3_gpu_run(
-        name: *const c_char,
+        name: *const std::ffi::c_char,
         buffers: *const Id,
         count: usize,
         params: *const u32,
@@ -29,11 +40,23 @@ unsafe extern "C" {
         y: usize,
         threads: usize,
     );
+    #[cfg(h3_metal)]
     fn h3_gpu_graph(op: i32, buffers: *const Id, p: *const u32);
 }
 // The native bridge has a single device and queue. Serialize Metal tests too.
 pub struct DeviceGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(h3_cuda)]
+impl DeviceGuard {
+    // The parent owns the process-wide lock. A scoped encoding thread
+    // owns its own streams, staging slots and pool. Only host data crosses
+    // the join. Never let a worker outlive the parent guard.
+    pub(crate) fn worker(&self) -> native::Result<impl Drop + '_> {
+        cuda::start()?;
+        Ok(DeviceGuard { _lock: None })
+    }
 }
 
 impl Drop for DeviceGuard {
@@ -42,6 +65,10 @@ impl Drop for DeviceGuard {
         // The bridge logs errors. Never panic while unwinding.
         unsafe { h3_gpu_submit(true) };
         FREE.with_borrow_mut(|m| m.clear());
+        #[cfg(h3_cuda)]
+        unsafe {
+            cuda::h3_cuda_stop()
+        };
     }
 }
 
@@ -58,28 +85,39 @@ pub fn try_init() -> native::Result<DeviceGuard> {
     static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = DEVICE.lock().unwrap();
     FREE.with_borrow_mut(|m| m.clear());
-    let code = CString::new(concat!(
-        include_str!("kernels.metal"),
-        "\n",
-        include_str!("attention.metal"),
-        "\n",
-        include_str!("quant.metal")
-    ))
-    .unwrap();
-    if !unsafe { h3_gpu_start(code.as_ptr()) } {
-        return Err(native::invalid(
-            "H3 needs a Metal device, MPS and Metal 3.2 shader support",
-        ));
+    #[cfg(h3_cuda)]
+    cuda::start()?;
+    #[cfg(h3_metal)]
+    {
+        let code = CString::new(concat!(
+            include_str!("kernels.metal"),
+            "\n",
+            include_str!("attention.metal"),
+            "\n",
+            include_str!("quant.metal")
+        ))
+        .unwrap();
+        if !unsafe { h3_gpu_start(code.as_ptr()) } {
+            return Err(native::invalid(
+                "H3 needs a Metal device, MPS and Metal 3.2 shader support",
+            ));
+        }
+        let split =
+            unsafe { h3_gpu_split_projections() } && std::env::var_os("H3_GPU_ONLY").is_none();
+        SPLIT.set(split);
     }
-    let split = unsafe { h3_gpu_split_projections() } && std::env::var_os("H3_GPU_ONLY").is_none();
-    SPLIT.set(split);
-    Ok(DeviceGuard { _lock: guard })
+    Ok(DeviceGuard { _lock: Some(guard) })
 }
+#[cfg(h3_metal)]
+const EXECUTION_FAILURE: &str = "Metal execution failed";
+#[cfg(h3_cuda)]
+const EXECUTION_FAILURE: &str = "CUDA execution failed";
+
 pub fn submit() {
-    assert!(unsafe { h3_gpu_submit(false) }, "Metal execution failed")
+    assert!(unsafe { h3_gpu_submit(false) }, "{EXECUTION_FAILURE}")
 }
 pub fn wait() {
-    assert!(unsafe { h3_gpu_submit(true) }, "Metal execution failed")
+    assert!(unsafe { h3_gpu_submit(true) }, "{EXECUTION_FAILURE}")
 }
 pub fn bf(x: f32) -> u16 {
     let b = x.to_bits();
@@ -106,7 +144,7 @@ thread_local! {
     static EXACT_SIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
-#[cfg(test)]
+#[cfg(all(test, h3_metal))]
 pub(crate) fn set_exact_size(exact: bool) {
     assert_eq!(recycled_bytes(), 0);
     EXACT_SIZE.set(exact);
@@ -150,6 +188,10 @@ pub fn set_split_projections(enabled: bool) -> bool {
 }
 pub fn trim() {
     wait();
+    #[cfg(h3_cuda)]
+    unsafe {
+        cuda::h3_clear_spill();
+    }
     FREE.with_borrow_mut(|m| m.clear());
     if std::env::var_os("MEM").is_some() {
         log_memory()
@@ -157,7 +199,12 @@ pub fn trim() {
 }
 pub fn log_memory() {
     eprintln!(
-        "Metal allocated {:.2}GB",
+        "{} {:.2}GB",
+        if cfg!(h3_cuda) {
+            "CUDA device usage"
+        } else {
+            "Metal allocated"
+        },
         unsafe { h3_gpu_bytes() } as f32 / 1e9
     )
 }
@@ -179,6 +226,8 @@ impl Drop for Storage {
 #[derive(Clone)]
 pub struct Tensor {
     data: Rc<Storage>,
+    #[cfg(h3_cuda)]
+    offset: usize,
     pub n: usize,
     pub d: usize,
 }
@@ -202,6 +251,8 @@ impl Tensor {
         #[cfg(test)]
         allocator::request(b.0, len * 2, b.1 * 2, temporary, reused);
         Self {
+            #[cfg(h3_cuda)]
+            offset: 0,
             data: Rc::new(Storage {
                 buffer: Some(b),
                 len,
@@ -214,12 +265,19 @@ impl Tensor {
     pub fn new(n: usize, d: usize) -> Self {
         Self::alloc(n, d, true)
     }
-    fn id(&self) -> Id {
-        self.data.buffer.as_ref().unwrap().0
+    #[cfg(h3_cuda)]
+    pub fn persistent(n: usize, d: usize) -> Self {
+        Self::alloc(n, d, false)
     }
+    fn id(&self) -> Id {
+        let ptr = self.data.buffer.as_ref().unwrap().0;
+        #[cfg(h3_cuda)]
+        let ptr = ptr.wrapping_byte_add(2 * self.offset);
+        ptr
+    }
+    #[cfg(h3_metal)]
     pub fn upload(n: usize, d: usize, fill: impl FnOnce(&mut [u16])) -> Self {
         let t = Self::alloc(n, d, false);
-        // A newly allocated shared buffer is zeroed and not yet in use by Metal.
         fill(unsafe { std::slice::from_raw_parts_mut(h3_gpu_ptr(t.id()).cast(), n * d) });
         t
     }
@@ -236,6 +294,7 @@ impl Tensor {
     }
     // A pooled buffer may still have queued GPU work, including a prefix
     // copy. Fence it and require unique ownership before a host write.
+    #[cfg(h3_metal)]
     pub fn rows_mut(&mut self, start: usize, rows: usize) -> &mut [u16] {
         assert!(start <= self.n && rows <= self.n - start);
         assert_eq!(self.n.checked_mul(self.d), Some(self.data.len));
@@ -249,6 +308,7 @@ impl Tensor {
         }
     }
 
+    #[cfg(h3_metal)]
     pub fn read(&self) -> Vec<u16> {
         // No GPU writes may be pending during the host copy.
         wait();
@@ -260,6 +320,8 @@ impl Tensor {
         assert_eq!(self.n * self.d % d, 0);
         Self {
             data: self.data.clone(),
+            #[cfg(h3_cuda)]
+            offset: self.offset,
             n: self.n * self.d / d,
             d,
         }
@@ -278,27 +340,33 @@ impl Tensor {
         });
         assert_eq!(self.d, w.d);
         let out = Self::new(self.n, w.n);
-        // Only these bias-free H3 projections matched Metal's BF16 results
-        // in the split tests. In particular, leave the 14336-wide FFN down
-        // projection on Metal because Accelerate sums it in a different order.
-        if SPLIT.get()
-            && b.is_none()
-            && self.n >= 2048
-            && matches!((self.d, w.n), (5376, 7168) | (7168, 5376) | (5376, 28672))
+        #[cfg(h3_cuda)]
+        self.cuda_linear(w, b, &out);
+        #[cfg(h3_metal)]
         {
-            self.split_linear(w, &out);
-            return out;
+            // Only these bias-free H3 projections matched Metal's BF16 results
+            // in the split tests. In particular, leave the 14336-wide FFN down
+            // projection on Metal because Accelerate sums it in a different order.
+            if SPLIT.get()
+                && b.is_none()
+                && self.n >= 2048
+                && matches!((self.d, w.n), (5376, 7168) | (7168, 5376) | (5376, 28672))
+            {
+                self.split_linear(w, &out);
+                return out;
+            }
+            let mut args = vec![self, w];
+            if let Some(b) = b {
+                assert_eq!(b.n * b.d, w.n);
+                args.push(b)
+            }
+            args.push(&out);
+            graph(0, &args, [self.n, self.d, w.n, b.is_some() as usize, 0, 0]);
         }
-        let mut args = vec![self, w];
-        if let Some(b) = b {
-            assert_eq!(b.n * b.d, w.n);
-            args.push(b)
-        }
-        args.push(&out);
-        graph(0, &args, [self.n, self.d, w.n, b.is_some() as usize, 0, 0]);
         out
     }
 
+    #[cfg(h3_metal)]
     fn split_linear(&self, w: &Self, out: &Self) {
         // Round the CPU portion down to a BLAS tile. Keep both engines
         // busy without making the GPU wait for the end of a long CPU job.
@@ -336,6 +404,7 @@ impl Tensor {
         );
     }
 }
+#[cfg(h3_metal)]
 pub fn graph(op: i32, args: &[&Tensor], p: [usize; 6]) {
     #[cfg(test)]
     let _timer = profile::section(match op {
@@ -365,6 +434,25 @@ pub(super) fn run(
     let ids: Vec<_> = args.iter().map(|t| t.id()).collect();
     let params: Vec<_> = params.iter().map(|&v| u32::try_from(v).unwrap()).collect();
     let name = CString::new(name).unwrap();
+    #[cfg(h3_cuda)]
+    {
+        assert_eq!(y, 1);
+        assert!(
+            unsafe {
+                cuda::h3_cuda_run(
+                    name.as_ptr(),
+                    ids.as_ptr(),
+                    ids.len(),
+                    params.as_ptr(),
+                    params.len() * 4,
+                    groups,
+                    threads,
+                )
+            },
+            "CUDA dispatch failed for {name:?}"
+        );
+    }
+    #[cfg(h3_metal)]
     unsafe {
         h3_gpu_run(
             name.as_ptr(),
@@ -484,6 +572,7 @@ impl Tensor {
         );
         y
     }
+    #[cfg(h3_metal)]
     pub fn stream(&self, k: &Tensor, v: &Tensor, limits: Option<&Tensor>) -> Self {
         let qh = self.d / 128;
         let kh = k.d / 128;
@@ -518,6 +607,7 @@ impl Tensor {
         );
         y
     }
+    #[cfg(h3_metal)]
     pub fn attend(&self, k: &Self, v: &Self, limits: &Self, d: usize) -> Self {
         assert!(
             matches!(d, 72 | 128)
@@ -560,6 +650,7 @@ impl Tensor {
     }
 }
 
+#[cfg(h3_metal)]
 impl Tensor {
     pub fn joint_attention(&self, k: &Tensor, v: &Tensor, d: usize) -> Self {
         if d != 128 || self.n < 5120 {
@@ -639,7 +730,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires Metal"]
+    #[ignore = "requires a GPU"]
     fn smaller_views_return_the_original_metal_buffer() {
         let _pool = crate::Pool::new();
         let _device = init();
@@ -647,8 +738,12 @@ mod tests {
         let large = Tensor::new(128, 64);
         let id = large.id();
         drop(large);
+        #[cfg_attr(h3_cuda, allow(unused_mut))]
         let mut small = Tensor::new(8, 16);
         assert_eq!(small.id(), id);
+        #[cfg(h3_cuda)]
+        small.upload_words(0, 128, |s| s.fill(bf(3.)));
+        #[cfg(h3_metal)]
         small.rows_mut(0, 8).fill(bf(3.));
         let view = small.view(32);
         drop(small);
@@ -675,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Metal"]
+    #[ignore = "requires a GPU"]
     fn early_return_clears_recycled_buffers() {
         fn interrupted() -> native::Result<()> {
             let _device = try_init()?;
@@ -689,7 +784,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Metal"]
+    #[ignore = "requires a GPU"]
+    #[cfg(h3_metal)]
     fn long_attention() {
         let _device = init();
         if !unsafe { h3_gpu_long_sdpa() } {
@@ -756,7 +852,8 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires Metal"]
+    #[ignore = "requires a GPU"]
+    #[cfg(h3_metal)]
     fn grouped_attention_matches_dense() {
         let _device = init();
         let mut seed = 123u32;
@@ -778,7 +875,8 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires Metal"]
+    #[ignore = "requires a GPU"]
+    #[cfg(h3_metal)]
     fn streamed_attention_matches_reference() {
         let _device = init();
         let mut seed = 42u32;
@@ -817,7 +915,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires Metal"]
+    #[ignore = "requires a GPU"]
     fn metal_math() {
         let _device = init();
         let a = Tensor::floats(&[1., 2., 3., 4.], 2);

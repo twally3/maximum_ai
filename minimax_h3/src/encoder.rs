@@ -100,6 +100,19 @@ fn vision(w: &Weights, [img, second]: [&Image; 2]) -> Vec<Tensor> {
 }
 
 pub fn encode(w: &Weights, p: &Prompt, images: &[[&Image; 2]]) -> Tensor {
+    #[cfg(h3_cuda)]
+    w.prefetch((0..50).flat_map(|i| {
+        [
+            "self_attn.q",
+            "self_attn.k",
+            "self_attn.v",
+            "self_attn.o",
+            "mlp.gate",
+            "mlp.up",
+            "mlp.down",
+        ]
+        .map(|op| format!("model.language_model.layers.{i}.{op}_proj.weight"))
+    }));
     let n = p.ids.len();
     let mut x = w.embeddings("model.language_model.embed_tokens.weight", &p.ids);
     let mut coords = Vec::with_capacity(n);
@@ -159,7 +172,7 @@ pub fn encode(w: &Weights, p: &Prompt, images: &[[&Image; 2]]) -> Tensor {
 }
 
 #[test]
-#[ignore = "requires Qwen3-VL and Metal"]
+#[ignore = "requires Qwen3-VL and a GPU"]
 fn condition_on_image() {
     use crate::{dit::Kind, media::Reference, tokenizer};
     let _pool = crate::Pool::new();
