@@ -142,3 +142,45 @@ fn rejects_invalid_queue_controls() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("concurrency"));
     }
 }
+
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "requires cached ACE models and Metal"]
+fn progress_keeps_audio_stdout_clean() {
+    let generate = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ace_music"))
+            .args([
+                "generate",
+                "Soft piano",
+                "--local-files-only",
+                "--duration",
+                "1",
+                "--no-end",
+                "--seed",
+                "42",
+                "--steps",
+                "2",
+                "--staged",
+                "-o",
+                "-",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let normal = generate(&[]);
+    assert!(normal.stdout.starts_with(b"RIFF"));
+    let log = String::from_utf8(normal.stderr).unwrap();
+    assert!(log.contains("Music complete • 25/25 tokens"));
+    assert!(log.contains("Diffusion step 2/2"));
+    assert!(log.contains("Decoding audio chunk 1/1"));
+    let quiet = generate(&["--quiet"]);
+    assert!(quiet.stderr.is_empty());
+    assert_eq!(normal.stdout, quiet.stdout);
+}

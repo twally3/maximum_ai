@@ -61,6 +61,7 @@ impl Dit {
         {
             return Err(invalid("Invalid render caption, duration or tempo"));
         }
+        g.progress.log(format_args!("Preparing text conditioning"));
         let text = condition.text();
         if self.cached.as_ref().is_some_and(|(key, _)| *key == text) {
             return Ok(());
@@ -233,7 +234,15 @@ impl Dit {
         let locked = reference.len() - redo * 128;
         let tail_redo = options.redo.min(tail.len() / 128);
         let begin = valid * 128 - tail.len();
-        let mut result = solver::integrate(initial, options, strength, |x, t, mid| {
+        g.progress.log(format_args!(
+            "Diffusion • {:?} • {valid} frames",
+            options.sampler
+        ));
+        let step_done = |step| {
+            g.progress
+                .log(format_args!("Diffusion step {step}/{}", options.steps))
+        };
+        let mut result = solver::integrate(initial, options, strength, step_done, |x, t, mid| {
             let mut input = x.to_vec();
             for i in 0..locked {
                 input[i] = (1. - t) * reference[i] + t * noise[i];

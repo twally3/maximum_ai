@@ -60,7 +60,8 @@ download   Verify and load the selected release [--audio-models]
   --model ID_OR_PATH --revision COMMIT    Pinned release only
   -o, --output PATH                       WAV, FLAC, M4A or stage text. Use - for stdout
   --format wav|flac|m4a                   Select format for stdout or default path
-  --out ROOT --quiet                      Create a session directory and print JSON
+  --out ROOT                              Create a session directory and print JSON
+  -q, --quiet                             Suppress progress on stderr
   --staged                                Release LM before rendering the composition
   --voice-auto FILE --lyrics-audio FILE   Use Parakeet on isolated vocals
   --voice-start SEC --style-start SEC     Override automatic clip selection
@@ -666,6 +667,9 @@ mod cli {
             #[cfg(feature = "covers")]
             {
                 let path = audio.ok_or_else(|| invalid("lyrics requires --audio FILE"))?;
+                if !quiet {
+                    eprintln!("Transcribing lyrics");
+                }
                 let heard = recognize(path, c.local_files_only)?;
                 let lines = lyric_lines(&heard.words);
                 let text = if summary {
@@ -895,7 +899,13 @@ mod cli {
         }
         let latent = latent.map(read_latent).transpose()?;
         let t = Instant::now();
+        if !quiet && !batching {
+            eprintln!("ACE Music • https://acemusic.ai • seed {}", r.seed);
+        }
         let mut model = Model::new(c.clone())?;
+        if !quiet {
+            model.set_progress_handler(|message| eprintln!("{message}"));
+        }
         if let Some(path) = style_audio {
             let clip = model.reference_at(&path, ReferenceKind::Style, "", style_start)?;
             r.style = clip.tokens;
@@ -904,6 +914,9 @@ mod cli {
         if let Some(path) = lyrics_audio {
             #[cfg(feature = "covers")]
             {
+                if !quiet {
+                    eprintln!("Transcribing lyrics");
+                }
                 let heard = recognize(path, c.local_files_only)?;
                 if heard.text.trim().is_empty() {
                     return Err(invalid("No lyrics recognized"));
@@ -942,6 +955,9 @@ mod cli {
         if let Some(path) = cover {
             #[cfg(feature = "covers")]
             {
+                if !quiet {
+                    eprintln!("Transcribing cover with SheetSage2");
+                }
                 let result = transcribe(path, c.local_files_only)?;
                 r.score = Some(result.abc.ok_or_else(|| {
                     invalid(
@@ -975,10 +991,11 @@ mod cli {
             remix.apply(&mut r)?;
         }
         if batching {
-            return queue.run(&mut model, &r);
-        }
-        if !quiet {
-            eprintln!("ACE Music • https://acemusic.ai • seed {}", r.seed);
+            queue.run(&mut model, &r, quiet)?;
+            if !quiet {
+                eprintln!("Finished in {:.2}s", t.elapsed().as_secs_f64());
+            }
+            return Ok(());
         }
         let mut plan = None;
         let mut score = None;
@@ -1186,6 +1203,9 @@ mod cli {
                 audio = model.filter(&audio, hiss)?;
             }
             let normalize = !raw && cmd != "filter";
+            if !quiet {
+                eprintln!("Writing {:.2} s of audio", frames as f64 / RATE as f64);
+            }
             if stdout {
                 let path = std::env::temp_dir().join(format!(
                     "ace-{}-{}.{}",
@@ -1273,12 +1293,15 @@ mod cli {
                     ("sample_rate", RATE.into()),
                     (
                         "output",
-                        output.map_or(Value::Null, |s| s.display().to_string().into())
+                        output
+                            .as_ref()
+                            .map_or(Value::Null, |s| s.display().to_string().into())
                     ),
                 ]))
             );
-        } else if !quiet {
-            if let Some(path) = output {
+        }
+        if !quiet {
+            if !stdout && let Some(path) = output {
                 eprintln!("Wrote {}", path.display())
             }
             eprintln!("Finished in {seconds:.2}s");

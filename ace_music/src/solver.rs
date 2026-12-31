@@ -36,6 +36,7 @@ pub(crate) fn integrate(
     mut x: Vec<f32>,
     options: &Render,
     strength: f32,
+    mut step_done: impl FnMut(usize),
     mut velocity: impl FnMut(&[f32], f32, bool) -> Result<Vec<f32>>,
 ) -> Result<Vec<f32>> {
     let mut history: Vec<Vec<f32>> = Vec::new();
@@ -63,6 +64,7 @@ pub(crate) fn integrate(
             history.insert(0, v);
             history.truncate(2);
         }
+        step_done(i + 1);
     }
     Ok(x)
 }

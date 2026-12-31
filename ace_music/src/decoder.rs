@@ -243,7 +243,12 @@ impl Decoder {
         let mut pos = 0usize;
         let mut start = 0;
         let mut previous = None;
+        let total = 1 + frames.saturating_sub(128).div_ceil(96);
+        let mut chunk = 0;
         while pos < frames {
+            chunk += 1;
+            g.progress
+                .log(format_args!("Decoding audio chunk {chunk}/{total}"));
             let end = (start + 128).min(frames);
             let next = if end < frames { end - 16 } else { end };
             let lo = start.max(pos.saturating_sub(10));

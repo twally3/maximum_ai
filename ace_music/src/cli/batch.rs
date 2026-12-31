@@ -30,7 +30,7 @@ impl Queue {
         }
         Ok(())
     }
-    pub fn run(&self, model: &mut Model, base: &Request) -> Result<()> {
+    pub fn run(&self, model: &mut Model, base: &Request, quiet: bool) -> Result<()> {
         let mut requests = if let Some(text) = &self.input {
             base.batch_json(text)?
         } else {
@@ -51,6 +51,9 @@ impl Queue {
             }
         }
         let width = self.concurrency.unwrap_or(4);
+        if !quiet {
+            eprintln!("ACE Music • {} songs • concurrency {width}", requests.len());
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
@@ -138,6 +141,14 @@ impl Queue {
             let mut gain = Value::Null;
             let mut output = Value::Null;
             if matches!(self.stage.as_str(), "" | "generate") {
+                if !quiet {
+                    eprintln!(
+                        "Rendering song {}/{} • seed {}",
+                        i + 1,
+                        requests.len(),
+                        r.seed
+                    );
+                }
                 let song = model.render_composition(r, c)?;
                 logs[i].finish(&song.audio.data, count)?;
                 let path = dir.join(format!("music.{}", self.format));
@@ -151,6 +162,9 @@ impl Queue {
                 write(&dir.join("latent.f32"), unsafe {
                     song.latent.align_to::<u8>().1
                 })?;
+                if !quiet {
+                    eprintln!("Wrote {}", path.display());
+                }
                 output = path.display().to_string().into();
             }
             let info = json::object([

@@ -176,11 +176,19 @@ fn integration_order_and_evaluations() {
             ..Default::default()
         };
         let mut count = 0;
-        let x = solver::integrate(vec![1.], &o, 1., |_, time, _| {
-            count += 1;
-            Ok(vec![time])
-        })
+        let mut steps = Vec::new();
+        let x = solver::integrate(
+            vec![1.],
+            &o,
+            1.,
+            |step| steps.push(step),
+            |_, time, _| {
+                count += 1;
+                Ok(vec![time])
+            },
+        )
         .unwrap();
+        assert_eq!(steps, [1, 2, 3, 4]);
         assert_eq!(count, calls);
         assert!((x[0] - expected).abs() < 1e-6);
     }
@@ -245,6 +253,9 @@ fn end_to_end() -> Result<()> {
         },
         ..case()
     };
+    let messages = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = messages.clone();
+    model.set_progress_handler(move |line| log.borrow_mut().push(line.to_owned()));
     let mut prefix = Vec::new();
     let song = model.generate_with_progress(&r, |plan, score, ids| {
         assert!(plan.contains("caption:") && score.is_none());
@@ -257,6 +268,18 @@ fn end_to_end() -> Result<()> {
     assert_eq!(song.latent.len(), 25 * 128);
     assert_eq!((song.audio.rows, song.audio.cols), (48000, 2));
     assert!(song.audio.finite() && song.audio.data.iter().any(|x| x.abs() > 1e-4));
+    model.clear_progress_handler();
+    let log = messages.borrow();
+    let mut lines = log.iter();
+    for stage in [
+        "Loading Q4",
+        "Plan pass",
+        "Music complete • 25/25 tokens",
+        "Diffusion step 3/3",
+        "Decoding audio chunk 1/1",
+    ] {
+        assert!(lines.any(|line| line.starts_with(stage)), "{log:?}");
+    }
     assert_eq!(model.decode(&song.latent)?.data, song.audio.data);
     Ok(())
 }

@@ -61,6 +61,7 @@ pub struct Kv<'a> {
 }
 
 pub struct Gpu {
+    pub progress: crate::progress::Progress,
     device: Handle,
     pool: Pool,
 }
@@ -73,6 +74,7 @@ impl Gpu {
             ));
         }
         Ok(Self {
+            progress: Default::default(),
             device: Handle(ptr),
             pool: Pool::default(),
         })

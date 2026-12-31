@@ -18,6 +18,8 @@ mod lm;
 #[cfg(feature = "metal")]
 mod model;
 #[cfg(feature = "metal")]
+mod progress;
+#[cfg(feature = "metal")]
 mod spectral;
 #[cfg(feature = "metal")]
 mod tokenizer;

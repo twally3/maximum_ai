@@ -295,6 +295,16 @@ impl Language {
 
     fn texts(&self, g: &Gpu, stage: Stage, jobs: &[Text<'_>]) -> Result<Vec<Result<String>>> {
         let mut active = Vec::new();
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let label = match stage {
+            Stage::Plan => "Plan pass",
+            Stage::Header => "ABC header",
+            Stage::Score => "ABC score",
+            Stage::Music => unreachable!(),
+        };
+        let mut meter = g.progress.tokens(label);
         let mut starts = Vec::new();
         let mut results = Vec::new();
         for (index, job) in jobs.iter().enumerate() {
@@ -312,6 +322,8 @@ impl Language {
             let generation = Generation::new(g, self, job.request, prompt.len() + cap, stage)?;
             starts.push(ids.len());
             prompt.extend_from_slice(&ids);
+            g.progress
+                .log(format_args!("{label} • prefilling {} tokens", prompt.len()));
             active.push(draft::Row::start(
                 generation,
                 g,
@@ -328,6 +340,7 @@ impl Language {
                 let i = row.index;
                 let mut closed = false;
                 let mut terminal = 0;
+                let before = row.ids.len();
                 let finished = row.drain(|ids, token| {
                     if matches!(token, END | 248046) {
                         return true;
@@ -346,6 +359,9 @@ impl Language {
                     };
                     closed
                 });
+                if let Some(meter) = &mut meter {
+                    meter.count += row.ids.len() - before + usize::from(closed);
+                }
                 if !finished {
                     return true;
                 }
@@ -381,6 +397,9 @@ impl Language {
                 }
                 false
             });
+            if let Some(meter) = &mut meter {
+                meter.update(None, active.is_empty());
+            }
             if !active.is_empty() {
                 draft::Row::advance(g, &mut active)?;
             }
@@ -419,6 +438,12 @@ impl Language {
         // plan. Decode the remaining suffixes together, retiring rows
         // independently just as for the first pass.
         while !jobs.is_empty() {
+            if rows
+                .iter()
+                .any(|&(_, attempt, corrections)| attempt > 0 || corrections > 0)
+            {
+                g.progress.log(format_args!("Revising plan"));
+            }
             let decoded = self.texts(g, Stage::Plan, &jobs)?;
             let pending = std::mem::take(&mut jobs);
             let indices = std::mem::take(&mut rows);
@@ -588,6 +613,30 @@ impl Language {
             .map(|job| self.music_prompt(job))
             .collect::<Result<Vec<_>>>()?;
         let mut codes: Vec<_> = jobs.iter().map(|j| j.request.prefix.clone()).collect();
+        let prefix = codes.iter().map(Vec::len).sum::<usize>();
+        let budget = prompts.iter().map(|(_, cap)| cap).sum::<usize>();
+        g.progress.log(format_args!(
+            "Generating music • budget {budget} tokens ({:.2} s)",
+            budget as f64 / 25.
+        ));
+        // Count only stable codes. A retry may discard uncommitted repetitions.
+        let mut tracking = g.progress.tokens("Music").map(|meter| {
+            let lengths = codes.iter().map(Vec::len).collect::<Vec<_>>();
+            (meter, lengths)
+        });
+        let mut report = |i: usize, ids: &[usize]| {
+            if let Some((meter, lengths)) = &mut tracking {
+                meter.count += ids.len().saturating_sub(lengths[i]);
+                lengths[i] = lengths[i].max(ids.len());
+                meter.update(Some((prefix, budget)), false);
+                let start = std::time::Instant::now();
+                emit(i, ids)?;
+                meter.exclude(start.elapsed());
+                Ok(())
+            } else {
+                emit(i, ids)
+            }
+        };
         let mut progress = Vec::new();
         let mut active = Vec::new();
         let start = |i: usize, codes: &[usize], attempt: u64| -> Result<_> {
@@ -596,6 +645,8 @@ impl Language {
             let mut input = prompt.clone();
             let ids: Vec<_> = codes.iter().map(|id| MUSIC + id).collect();
             input.extend_from_slice(&ids);
+            g.progress
+                .log(format_args!("Music • prefilling {} tokens", input.len()));
             let s = Generation::new(g, self, r, prompt.len() + cap, Stage::Music)?;
             draft::Row::start(
                 s,
@@ -612,7 +663,7 @@ impl Language {
             if prefix.len() < prompts[i].1 {
                 active.push(start(i, prefix, 0)?);
             } else {
-                emit(i, prefix)?;
+                report(i, prefix)?;
             }
         }
         while !active.is_empty() {
@@ -656,7 +707,7 @@ impl Language {
                         && (r.voice.is_none() || out.len() - p.run >= 25)
                     {
                         p.emitted = out.len() - p.run;
-                        if let Err(e) = emit(i, &out[..p.emitted]) {
+                        if let Err(e) = report(i, &out[..p.emitted]) {
                             error = Some(e);
                             return true;
                         }
@@ -685,13 +736,16 @@ impl Language {
                     return Err(invalid("Model emitted no music tokens"));
                 }
                 if out.len() > p.emitted {
-                    emit(i, out)?;
+                    report(i, out)?;
                 }
                 active.remove(j);
             }
             if !active.is_empty() {
                 draft::Row::advance(g, &mut active)?;
             }
+        }
+        if let Some((mut meter, _)) = tracking {
+            meter.update(Some((prefix, budget)), true);
         }
         Ok(codes)
     }

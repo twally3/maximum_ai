@@ -88,6 +88,17 @@ impl Model {
             filter: None,
         })
     }
+    /// Receive human-readable stage and progress messages. The library is
+    /// silent by default. This does not change streaming or checkpoint callbacks.
+    pub fn set_progress_handler(&mut self, report: impl Fn(&str) + 'static) {
+        self.g.progress.0 = Some(Box::new(report));
+    }
+
+    /// Stop reporting status messages for this session.
+    pub fn clear_progress_handler(&mut self) {
+        self.g.progress.0 = None;
+    }
+
     fn files(&self) -> Result<PinnedFiles<'static>> {
         let files = Cache::workspace(self.config.local_files_only)?
             .pinned_files(&releases::RELEASE, &self.config.model)?;
@@ -98,6 +109,14 @@ impl Model {
     }
     fn language(&mut self) -> Result<()> {
         if self.lm.is_none() {
+            let precision = match self.config.bits {
+                4 => "Q4",
+                8 => "Q8",
+                _ => "BF16",
+            };
+            self.g
+                .progress
+                .log(format_args!("Loading {precision} language model"));
             let adapters = self
                 .config
                 .lora
@@ -109,6 +128,9 @@ impl Model {
                 language.weights.adapters = adapters;
             }
             if self.config.draft_text + self.config.draft_music > 0 {
+                self.g
+                    .progress
+                    .log(format_args!("Loading DSpark draft model"));
                 language.load_draft(
                     &self.g,
                     &self.files()?,
@@ -122,6 +144,9 @@ impl Model {
     }
     fn diffusion(&mut self) -> Result<()> {
         if self.dit.is_none() {
+            self.g
+                .progress
+                .log(format_args!("Loading diffusion model and text encoders"));
             let adapters = self
                 .config
                 .dit_lora
@@ -138,6 +163,7 @@ impl Model {
     }
     fn codec(&mut self) -> Result<()> {
         if self.decoder.is_none() {
+            self.g.progress.log(format_args!("Loading audio decoder"));
             self.decoder = Some(decoder::Decoder::load(&self.g, &self.files()?)?);
         }
         Ok(())
@@ -239,6 +265,9 @@ impl Model {
     pub fn plan_batch(&mut self, requests: &[Request], concurrency: usize) -> Result<Vec<String>> {
         let mut result = Vec::new();
         for group in groups(requests, concurrency)? {
+            self.g
+                .progress
+                .group(result.len(), group.len(), requests.len());
             self.language()?;
             result.extend(self.lm.as_ref().unwrap().plans(&self.g, group)?);
             self.g.clear();
@@ -253,6 +282,9 @@ impl Model {
     ) -> Result<Vec<Composition>> {
         let mut result = Vec::new();
         for group in groups(requests, concurrency)? {
+            self.g
+                .progress
+                .group(result.len(), group.len(), requests.len());
             result.extend(self.score_group(group, true)?);
             self.g.clear();
         }
@@ -278,6 +310,9 @@ impl Model {
     ) -> Result<Vec<Composition>> {
         let mut results = Vec::new();
         for group in groups(requests, concurrency)? {
+            self.g
+                .progress
+                .group(results.len(), group.len(), requests.len());
             let mut compositions = self.score_group(group, false)?;
             let mut jobs = Vec::new();
             for (i, (request, c)) in group.iter().zip(&compositions).enumerate() {
@@ -808,6 +843,11 @@ impl<'a> Timeline<'a> {
                 window.redo = 0;
                 self.retake = false;
             }
+            g.progress.log(format_args!(
+                "Rendering window {:.2}–{:.2} s",
+                start as f64 / 25.,
+                end as f64 / 25.
+            ));
             let part = dit.generate(
                 g,
                 &ids[start..end],
@@ -845,6 +885,7 @@ impl Model {
                 "Expected up to 600 seconds of finite stereo PCM at 48 kHz",
             ));
         }
+        self.g.progress.log(format_args!("Encoding source audio"));
         let files = encoder::assets(&releases::MS2, self.config.local_files_only)?;
         let net =
             encoder::Network::load(&encoder::weights(&files, "ms2_latent_encoder.safetensors")?)?;
@@ -917,6 +958,7 @@ impl Model {
         if strength == 0. {
             return Ok(audio.clone());
         }
+        self.g.progress.log(format_args!("Filtering audio"));
         if self.filter.is_none() {
             self.filter = Some(filter::Filter::load(&self.g, self.config.local_files_only)?);
         }

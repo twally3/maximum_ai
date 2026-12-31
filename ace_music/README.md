@@ -25,7 +25,9 @@ target/release/ace_music generate "Quiet downtempo synth pop, clear female voice
   --save outputs/verse --output outputs/verse/song.flac
 ```
 
-For a new directory on each run, use `--out outputs/runs` with `generate`. This selects the reference CLI's fixed first window, writes `music.wav` and the composition files in a unique subdirectory, and prints JSON with the session path, token count, samples per channel and listening gain. `--quiet` suppresses routine status messages. `--staged` finishes composition and releases the language model before loading the renderers. This reduces peak memory and delays the first audio callback.
+During generation the CLI reports model loading, plan and ABC token rates, music tokens against the budget, rendering windows, diffusion steps and decoder chunks on stderr. Music progress includes retained codes. The rate counts new codes and excludes time spent in streaming callbacks. Batch token counts cover the current group of songs. Use `-q` or `--quiet` to suppress progress. JSON, stage text and piped audio stay on stdout.
+
+For a new directory on each run, use `--out outputs/runs` with `generate`. This selects the reference CLI's fixed first window, writes `music.wav` and the composition files in a unique subdirectory, and prints JSON with the session path, token count, samples per channel and listening gain. `--staged` finishes composition and releases the language model before loading the renderers. This reduces peak memory and delays the first audio callback.
 
 ### Generating several songs
 
@@ -216,6 +218,8 @@ fn main() -> Result<()> {
     save_audio("outputs/ace-library.wav", &song.audio, true)
 }
 ```
+
+The library is silent by default. Call `model.set_progress_handler(|line| eprintln!("{line}"))` for the same stage updates as the CLI. Call `model.clear_progress_handler()` to stop them. Streaming and checkpoint callbacks work independently.
 
 Reuse the [Model](src/model.rs) across requests. Components load on demand. `preload` warms all three. `stream` passes stable blocks of unprocessed interleaved stereo floats to a fallible callback and returns the composition and latent. Returning an error cancels generation at the callback. `plan`, `score`, `compose`, `render`, `variation`, `edit` and `decode` expose individual stages. `stream_with_progress` and `generate_with_progress` report the plan, score and committed codes and support cancellation. `encode_latent`, `tokenize`, `encode`, `reference_at`, `recognize_voice` and `filter` handle recordings. Use `recognize` and `lyric_lines` for timed lyrics. Pass the source PCM to `edit_with_audio` to retain samples outside the joins. `save_audio_with_gain` returns the applied linear gain. Library edit ranges use 25 Hz frame indices with an exclusive end.
 
