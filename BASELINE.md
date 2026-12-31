@@ -1281,3 +1281,133 @@ was 40.21 GiB and system swap usage was 959.69 MiB.
 
 The observed peak was 2.054 GiB below the estimated 40 GiB. This result
 does not establish the peak or swap activity of later blocks or passes.
+
+## ACE Music v1 Flash
+
+The [native implementation](ace_music/README.md) was compared with the
+[MLX reference at bfce863](https://github.com/ACE-Music/ACE-Music-V1-Flash/tree/bfce8631e4bb70566bf9a6b9f28dfa998af9cfde)
+using [Flash revision 24af681](ace_music/src/releases.rs) on the same M3 Max,
+48 GiB, macOS 27.3.1, rustc 1.100.1 release build. Reference runs used
+Python 3.13, MLX 0.33.0 and mlx-lm 0.32.2 with Winograd convolutions disabled.
+The [end-to-end comparison](ace_music/bench/END_TO_END.md) includes caption
+processing through mastered 24-bit WAV output with both models resident.
+Over 60 paired queues of 1–16 songs and 1–120 seconds per song, Rust
+generated 2,080.52 seconds of audio in 782.70 seconds. MLX generated 2,075.00
+seconds in 1,030.74 seconds. Rust delivered 1.320× throughput and finished
+first on every pair. The 49 pairs with matching per-song lengths measured
+1.307× throughput. The closest individual time difference was 0.100 s on
+a roughly 11 s job. See the [per-song lengths and stage timings](ace_music/bench/end-to-end-results.tsv).
+
+The component times below are seconds and exclude weight loading, file integrity checks, mastering
+and file output. LM timings are medians of four warm trials after one warm-up
+with a fresh cache per trial. The other timings use the second of two runs.
+Diffusion reuses the text condition.
+
+| Workload | MLX | Rust | Output comparison |
+| --- | ---: | ---: | --- |
+| Plan prefill, 55 tokens | 0.035 | 0.032 | 27.89 dB for first logits |
+| Plan, 50 greedy decode steps | 0.350 | 0.312 | Same first 50 plan tokens observed |
+| Music prefill, 94 tokens | 0.042 | 0.045 | Same first music token |
+| Music, 500 greedy decode steps | 3.086 | 2.641 | Same first 5 music tokens observed |
+| Diffusion, 25 frames | 0.173 | 0.167 | 37.06 dB |
+| Decoder, 25 frames | 0.103 | 0.087 | 47.06 dB |
+| Diffusion, 768 frames | 0.989 | 0.972 | 37.61 dB |
+| Decoder, 768 frames | 3.871 | 2.955 | 53.02 dB |
+
+Trimming unused context reduced the 768-frame Rust decoder time from
+3.480 s. The original and trimmed decoders also produced identical samples
+on a 225-frame overlap test with a near-duplicate final chunk.
+
+For the sampled runs below, timings include prefill and sampling. Each
+runtime used one request, the 4-bit target, loop depth 2, seed 42 and the
+reference plan and music sampling presets. Music EOS was disabled. DSpark
+used seven text and four music proposals per round. Both runtimes quantize
+the BF16 drafter to four bits at load time. Rust reuses the target's
+vocabulary weights.
+
+| Sampled workload | MLX without draft | Rust without draft | MLX with draft | Rust with draft |
+| --- | ---: | ---: | ---: | ---: |
+| 50 plan tokens | 0.422 | 0.319 | 0.273 | 0.180 |
+| 500 music tokens | 3.556 | 2.607 | 2.012 | 1.625 |
+
+At these settings Rust took 1.625 seconds for 500 music tokens with
+DSpark, about 19% less time than MLX. Single requests opt into speculation
+to avoid an extra checkpoint download. CLI queues enable it by default.
+
+The [broader speculative benchmark](ace_music/bench/README.md) measured
+30 configurations over five seeds each. Both runtimes generated 27,200
+tokens with the same stage budgets. Total elapsed time was 129.35 s for
+MLX and 107.00 s for Rust. Rust had a lower median for every configuration
+and lower time on 143 of 150 runs. A repeat of eight cases with changed
+run order gave a smaller 1.13× speedup. The two implementations use different
+random streams, so sampled sequences and acceptance rates differ. The
+results cover single-request LM inference on this machine. They do not
+establish overall song generation speed or musical quality. Both audio
+decoders received the same reference latent.
+
+The [Flash batch sweep](ace_music/bench/BATCHES.md) tested 37 configurations
+at queue lengths 1, 2, 3, 4, 5, 8, 12 and 16, with at most four active songs.
+It covered all three precisions and loop depths, all LM stages, unequal lengths
+and top-k up to 1,000. Both runtimes generated 56,736 tokens over 111 paired
+runs. Rust took 133.437 s and MLX took 151.966 s, or 1.139× throughput.
+Rust had lower median latency for all 37 configurations and finished sooner
+on 104 of 111 pairs. For four 512-token music requests Rust took a median of
+3.337 s compared with 4.080 s for MLX. These times exclude the audio stages.
+
+A one-second stereo excerpt from the quick start gave 81.66 dB for the MS2
+latent and 73.94 dB for Hissyfilter at strength 0.7. On the identical MLX
+latent the BF16 audio tokenizer agreed on 24 of 25 codes. On the deterministic
+sine latent it agreed on all 25.
+
+### Reproduce the Flash measurements
+
+Run from the workspace root. The download command is only needed once.
+The regular ignored tests include fixed checks against MLX values, a
+rank-one adapter calculation, and a one-second end-to-end test that checks
+frame counts, finite non-silent stereo output and exact re-decoding.
+
+```sh
+cargo run --release --locked -p ace_music -- download --audio-models --draft-text 7
+cargo test --release --offline --locked -p ace_music --lib -- --ignored --skip speculative_matrix --skip end_to_end_matrix --nocapture --test-threads=1
+ACE_DRAFT=7 cargo test --release --offline --locked -p ace_music --lib -- --ignored --nocapture sampled_benchmark --test-threads=1
+ACE_LONG=1 cargo test --release --offline --locked -p ace_music --lib -- --ignored --nocapture compare_ --test-threads=1
+```
+
+Without external arrays, diffusion and decoding each use a deterministic input
+`sin(0.123 * i)`. For full-array comparisons, set `ACE_FIXTURES` to the
+directory of reference files described below. The tests read flat,
+little-endian float32 in row-major order. With `ACE_LONG=1`, prepend
+`long-` to the three audio filenames. Signal to error ratio uses
+`10 log10(sum(reference²) / sum((reference - output)²))`.
+
+- For [language](ace_music/src/lm.rs), use the 4-bit Flash loop at depth 2,
+  no speculative decoding, caption `Sparse brushed drums and soft piano`,
+  empty lyrics, no reference, ABC off. Build the standard chat with
+  `prepare_user_prompt` and `build_chat_prompt`. Start each run with an empty
+  cache. Save the last prompt position's first 248,077 logits to
+  `ace-logits.f32`. Greedily evaluate one new token at a time and synchronize
+  each step. For music, append the literal plan from `music_benchmark` with
+  two trailing newlines and restrict the choice to IDs 248077–280844.
+- For sampled timings, use the reference's `LoopLMRuntime.load_models(4)`,
+  `select_head` and `generate_one` with mlx-dspark 0.21.3. Use the same
+  prompt IDs as above, default truncation and repetition settings and
+  `no_end=True`. Pass the proposal count explicitly. Synchronize MLX after
+  each sequence. The corresponding Rust test is `lm::sampled_benchmark`.
+- For [diffusion](ace_music/src/dit.rs), use the same caption, empty lyrics,
+  duration 1 or 31 seconds and no other metadata. Use BF16 text encoders,
+  codes 0 through N−1, full context, an empty reference, two midpoint
+  intervals (four evaluations), scale 1 and no redo. Feed both models
+  `numpy.random.default_rng(123).normal(size=(N,128)).astype(numpy.float32)`
+  as `ace-noise.f32`. Save the MLX latent as `ace-latent.f32`.
+- For [decoding](ace_music/src/decoder.rs), pass that latent to the FP16
+  decoder, synchronize, and save `ace-pcm.f32` as interleaved stereo. N is
+  25 or 768, yielding 48,000 or 1,474,560 sample frames per channel.
+- For audio import, set `ACE_AUDIO_FIXTURES` to a directory containing
+  `input.f32` (48,000 stereo frames), `enc.f32` (25 by 128) and `filtered.f32`
+  (48,000 stereo frames). The fixture uses the first second of the original
+  seed-123 six-second jazz smoke run, signed 24-bit PCM divided by 8,388,608.
+  Use MLX `LatentEncoder` on channels-first input, `Hissyfilter.apply_filter`
+  on interleaved stereo and `audio_tokenizer.tokenize` on the reference
+  latent without caption or lyrics. The test includes codes for the original
+  recording. Without these files the tests use built-in MLX samples from
+  a stereo sine wave and the codes for a sine latent.

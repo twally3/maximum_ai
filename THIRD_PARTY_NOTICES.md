@@ -3,6 +3,24 @@
 The workspace [license](LICENSE) covers the original code. The source
 components and model weights listed below have separate licenses.
 
+## ACE Music v1 Flash
+
+The [Rust and Metal implementation](ace_music/README.md) follows the
+[ACE Music v1 Flash reference](https://github.com/ACE-Music/ACE-Music-V1-Flash/tree/bfce8631e4bb70566bf9a6b9f28dfa998af9cfde)
+under the [Apache License 2.0](LICENSE). The [ACE Music](https://acemusic.ai)
+weights are downloaded separately with their [Community License Agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/24af681c6be59f85cca8213a898de2e0b854ea04/LICENSE).
+
+ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.
+
+The [Flash text examples](ace_music/data/examples.json) are the reference's 200 numbered SongBench prompts, copied unchanged. See the [upstream acknowledgements](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/bfce8631e4bb70566bf9a6b9f28dfa998af9cfde/docs/ACKNOWLEDGEMENTS.md#composer-examples) and [license](ace_music/data/LICENSE).
+
+Optional recording tools download the [MS2 encoder](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-MS2-Latent-Encoder/tree/5e03a95288047135273a99d13d5a33166d8d32f8)
+and [Hissyfilter](https://huggingface.co/mcnameface/ACE-Music-v1-Flash-hissyfilter/tree/514702c059ac71b1518a768dda3e0cf0bf7fe771)
+from mcnameface, each with Apache 2.0 and ACE Music license files. The
+[HoppouAI audio tokenizer](https://huggingface.co/HoppouAI/ACE-Music-v1-Flash-LM-Audio-Tokenizer/blob/4bf3f89aedf20ee4bda487e56814e7dfa730dc02/NOTICE)
+includes a language model adapter and projector under the ACE Music agreement.
+The resolver verifies the license and notice files with the weights.
+
 ## YuE2
 
 The [YuE2](yue2/README.md) [Rust VAE](yue2/src/vae.rs) and

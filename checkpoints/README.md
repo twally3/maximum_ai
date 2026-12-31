@@ -8,6 +8,7 @@ Run the model CLI from the workspace root. A first run downloads model data and 
 
 | Project | Checkpoints | Release definitions |
 | --- | --- | --- |
+| [ACE Music](../ace_music/README.md) | v1 Flash, 4-bit LM by default, BF16 DiT, FP16 decoder, optional DSpark, MS2, audio tokenizer and Hissyfilter | [Flash components](../ace_music/src/releases.rs) |
 | [YuE2](../yue2/README.md) | YuE2-3B and YuE2-Vae | [Transformer and decoder](../yue2/src/releases.rs) |
 | [SheetSage2](../sheetsage2/README.md) | SheetSage2 and MERT-v2-FullSong | [Adapter and parent](../sheetsage2/src/releases.rs) |
 | [Qwen3-TTS](../qwen3_tts/README.md) | Base, CustomVoice, VoiceDesign and Tokenizer-12Hz | [Speech models and tokenizer](../qwen3_tts/src/releases.rs) |
@@ -16,7 +17,7 @@ Run the model CLI from the workspace root. A first run downloads model data and 
 | [Nemotron](../nemotron/README.md) | 3.5 ASR Streaming 0.6B Q8_0 GGUF | [Speech recognizer](../nemotron/src/releases.rs) |
 | [Parakeet](../parakeet/README.md) | TDT 0.6B v3 Q8_0 GGUF | [Speech recognizer](../parakeet/src/releases.rs) |
 
-The [inference baseline](../BASELINE.md#reproduce) lists the four default music commits. Direct audio covers use all four. Standalone YuE2 decoding only needs the VAE. Qwen speech commands use one speech model and a shared tokenizer. Encoding and decoding need only the tokenizer.
+The [inference baseline](../BASELINE.md#reproduce) lists the four default YuE2 and SheetSage2 commits. Direct YuE2 covers use all four. ACE Music covers use the two SheetSage2 commits and the [Flash release](../ace_music/src/releases.rs). Automatic ACE word recognition uses the Parakeet GGUF. Run `ace_music download --audio-models` to cache import and filtering assets. Standalone YuE2 decoding only needs the VAE. Qwen speech commands use one speech model and a shared tokenizer. Encoding and decoding need only the tokenizer.
 
 The cache stores default snapshots under `models/<owner>--<model>/<commit>/`. A different GGUF filename uses `<commit>--<filename>` so multiple files at one revision can coexist. It stages downloads in a separate `.part` directory and resumes interrupted transfers. The resolver verifies files before publishing the snapshot. It checks cached weights again on each load.
 
@@ -32,6 +33,7 @@ Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag a
 
 | CLI | Checkpoint | Source option | Revision option |
 | --- | --- | --- | --- |
+| ACE Music | Flash components selected by command and `--bits` | `--model` | `--revision` (pinned commit only) |
 | MiniMax H3 | Pipeline | `--model` | `--revision` (pinned commit only) |
 | Nemotron and Parakeet | Speech recognizer | `--model` | `--revision` |
 | Qwen Image 2.1 | Pipeline | `--model` | `--revision` (pinned commit only) |

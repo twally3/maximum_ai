@@ -1,0 +1,144 @@
+use std::process::Command;
+
+#[test]
+fn help_is_available_without_checkpoints() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ace_music"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("ACE Music") && help.contains("https://acemusic.ai"));
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn invalid_requests_fail_before_inference() {
+    for (flag, value, error) in [
+        ("--duration", "NaN", "Duration"),
+        ("--output", "song.mp3", ".wav"),
+        ("--revision", "main", "pinned"),
+        ("--loop-depth", "0", "loop depth"),
+        ("--steps", "0", "steps"),
+        ("--music-top-k", "0", "sampling"),
+        ("--voice", "", "No such file"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ace_music"))
+            .args(["generate", "Clouds", "--local-files-only", flag, value])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(error), "{flag} returned {err}");
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn validate_import_and_drafting_before_model_access() {
+    for (args, expected) in [
+        (&["encode", "--audio", "file.wav"][..], "--save"),
+        (
+            &["filter", "--audio", "file.wav", "--hissyfilter", "1.1"],
+            "strength",
+        ),
+        (&["tokenize"], "--latent"),
+        (&["plan", "Clouds", "--draft-text", "9"], "Draft lengths"),
+        (
+            &["generate", "Clouds", "--style-start", "0"],
+            "Reference start",
+        ),
+        (
+            &["generate", "Clouds", "--out", "run", "--save", "run"],
+            "--out sets",
+        ),
+        (
+            &[
+                "plan",
+                "Clouds",
+                "--voice-auto",
+                "a.wav",
+                "--voice-auto",
+                "b.wav",
+            ],
+            "one voice",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ace_music"))
+            .args(args)
+            .arg("--local-files-only")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(expected), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn inspect_session_and_export_scores_offline() -> native::Result<()> {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "ace-local-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::create_dir(&root)?;
+    let dir = root.join("first");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("tokens.json"), "[1,2,3,4]")?;
+    fs::write(dir.join("caption.txt"), "Quiet flute")?;
+    fs::write(dir.join("score.abc"), "X:1\nM:4/4\nL:1/4\nK:C\nC2z2|")?;
+    for (cmd, path) in [("list", &root), ("show", &dir)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ace_music"))
+            .arg(cmd)
+            .arg(path)
+            .output()?;
+        assert!(out.status.success());
+        assert!(String::from_utf8(out.stdout)?.contains("Quiet flute"));
+    }
+    let midi = Command::new(env!("CARGO_BIN_EXE_ace_music"))
+        .arg("export-score")
+        .arg(&dir)
+        .args(["--format", "midi", "-o", "-"])
+        .output()?;
+    assert!(midi.status.success() && midi.stdout.starts_with(b"MThd"));
+    let dest = root.join("out.musicxml");
+    let xml = Command::new(env!("CARGO_BIN_EXE_ace_music"))
+        .arg("export-score")
+        .arg(&dir)
+        .arg("-o")
+        .arg(&dest)
+        .output()?;
+    assert!(xml.status.success() && fs::read_to_string(dest)?.contains("<duration>960</duration>"));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn lists_flash_prompts_without_loading_models() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ace_music"))
+        .arg("examples")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let lines = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(lines.lines().count(), 200);
+    assert!(lines.starts_with("001\t"));
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn rejects_invalid_queue_controls() {
+    for args in [["--count", "0"], ["--concurrency", "5"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ace_music"))
+            .args(["generate", "Piano", "--local-files-only", "--count", "2"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("concurrency"));
+    }
+}

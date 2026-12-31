@@ -1,0 +1,17 @@
+[package]
+name = "ace_music"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["metal", "covers"]
+metal = ["native/metal", "sheetsage2?/metal", "parakeet?/metal"]
+covers = ["dep:sheetsage2", "dep:parakeet"]
+
+[dependencies]
+native.workspace = true
+checkpoints.workspace = true
+sheetsage2 = { workspace = true, optional = true }
+parakeet = { workspace = true, optional = true }

@@ -4,6 +4,7 @@ Run AI models locally on macOS with Rust. The workspace uses the Rust standard l
 
 | Package | What you can do |
 | --- | --- |
+| [ACE Music](https://acemusic.ai) [v1 Flash](ace_music/README.md) | Generate or stream stereo music, work with ABC scores, import recordings, filter hiss and edit sections. |
 | [YuE2](yue2/README.md) | Generate a song, edit a score, [cover a recording](yue2/README.md#cover-a-recording) or decode saved latents. |
 | [SheetSage2](sheetsage2/README.md) | Transcribe audio to ABC, MIDI and timed annotations. |
 | [Qwen3-TTS](qwen3_tts/README.md) | Generate or stream speech, clone a voice and encode or decode speech tokens. |
@@ -16,11 +17,12 @@ Run AI models locally on macOS with Rust. The workspace uses the Rust standard l
 
 ## Build and run
 
-MiniMax H3 and Qwen Image inference require Apple silicon and macOS 15 or later. The other models run on Intel or Apple silicon with macOS 12 or later. YuE2 and SheetSage2 target macOS 11 or later. Install Rust with support for the 2024 edition and Apple's Command Line Tools.
+ACE Music, MiniMax H3 and Qwen Image inference require Apple silicon and macOS 15 or later. The other models run on Intel or Apple silicon with macOS 12 or later. YuE2 and SheetSage2 target macOS 11 or later. Install Rust with support for the 2024 edition and Apple's Command Line Tools.
 Run all commands from the workspace root.
 
 ```sh
 cargo build --workspace --release --locked
+cargo run --release -p ace_music -- --help
 cargo run --release -p yue2 -- --help
 cargo run --release -p sheetsage2 -- --help
 cargo run --release -p qwen3_tts -- --help
@@ -31,6 +33,16 @@ cargo run --release -p nemotron -- --help
 ```
 
 The build and help commands do not download weights. On first use, each model downloads its [pinned checkpoints](checkpoints/README.md) to `models/`. Use `--local-files-only` to run offline. Give each run a new output path under `outputs/`. Git ignores both directories.
+
+### Generate a short instrumental with ACE Music
+
+```sh
+cargo run --release --locked -p ace_music -- generate \
+  "Sparse brushed drums and soft piano, intimate instrumental jazz trio, warm acoustic bass" \
+  --duration 6 --no-end --seed 123 --save outputs/ace --output outputs/ace/song.wav
+```
+
+The [ACE Music guide](ace_music/README.md) covers [batch generation](ace_music/README.md#generating-several-songs), lyrics, scores, importing audio, editing, saved progress and the library API.
 
 ### Generate a song and transcribe it
 
@@ -90,9 +102,9 @@ cargo run --release -p nemotron -- --list-devices
 
 ## Build features
 
-The model projects enable `metal` by default. They use Metal on supported devices and Accelerate for CPU operations. MiniMax H3 and Qwen Image require Metal for inference. For the other models, to use the CPU for one run, pass `--backend cpu` after `--`. To exclude Metal at build time, use `--no-default-features`. Both builds require macOS.
+The model projects enable `metal` by default. They use Metal on supported devices and Accelerate for CPU operations. ACE Music, MiniMax H3 and Qwen Image require Metal for inference. For the other models, to use the CPU for one run, pass `--backend cpu` after `--`. To exclude Metal at build time, use `--no-default-features`. Both builds require macOS.
 
-YuE2 also enables `covers` by default for direct transcription with SheetSage2. See the [YuE2 build combinations](yue2/README.md#build-features) and [shared runtime settings](native/README.md#runtime-settings).
+ACE Music and YuE2 also enable `covers` by default for direct transcription with SheetSage2. ACE also uses this feature for Parakeet word recognition. See the [YuE2 build combinations](yue2/README.md#build-features) and [shared runtime settings](native/README.md#runtime-settings).
 
 ## Tests
 
@@ -102,11 +114,13 @@ Run the standard tests without model weights or network access.
 cargo test --offline --locked --workspace --all-targets
 ```
 
-The full suite also exercises Metal, Core Audio and inference. It needs the four [music checkpoints](BASELINE.md#reproduce), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the two [Qwen Image pipelines](qwen_image/README.md#checkpoints-and-runtime), both [H3 partitions and all eight adapters](minimax_h3/README.md#checkpoints), the [Nemotron GGUF](nemotron/README.md#checkpoint), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The Qwen Image benchmarks include slow 2K workloads. To skip those, append `--skip benchmark_dit_block --skip benchmark_attention_2k --skip full_resolution`. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
+The full suite also exercises Metal, Core Audio and inference. It needs the [ACE Music checkpoints and audio components](ace_music/README.md#checkpoints), the four [YuE2 and SheetSage2 checkpoints](BASELINE.md#reproduce), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the two [Qwen Image pipelines](qwen_image/README.md#checkpoints-and-runtime), both [H3 partitions and all eight adapters](minimax_h3/README.md#checkpoints), the [Nemotron GGUF](nemotron/README.md#checkpoint), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The Qwen Image benchmarks include slow 2K workloads. To skip those, append `--skip benchmark_dit_block --skip benchmark_attention_2k --skip full_resolution`. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
 
 ```sh
 cargo test --offline --locked --release --workspace --all-targets -- --include-ignored --test-threads=1
 ```
+
+The [ACE Music benchmark](ace_music/bench/README.md) needs the 4-bit, 8-bit and BF16 checkpoints and drafter. Append `--skip speculative_matrix` to omit it.
 
 See [Contributing](CONTRIBUTING.md) to add a project and [Inference baseline](BASELINE.md) to compare performance.
 

@@ -135,3 +135,22 @@ fn explicit_shards_ignore_unverified_indexes_and_extra_files() -> Result<()> {
     assert!(Weights::open_files(&dir.0, ["../a.safetensors"]).is_err());
     Ok(())
 }
+
+#[test]
+fn packed_words_are_opt_in_and_keep_their_bytes() -> Result<()> {
+    let dir = TestDir::new();
+    let file = "model.safetensors";
+    let header = r#"{"x":{"dtype":"U32","shape":[1],"data_offsets":[0,4]}}"#;
+    write_shard(&dir.0.join(file), header, &[1, 2, 3, 255])?;
+    assert!(Weights::open(&dir.0).is_err());
+    let (floats, packed) = Weights::open_packed(&dir.0, file)?;
+    assert!(!floats.contains("x"));
+    assert_eq!(packed["x"].raw_bytes(), &[1, 2, 3, 255]);
+    write_shard(
+        &dir.0.join("bad.safetensors"),
+        &header.replace("[1]", "[2]"),
+        &[0; 4],
+    )?;
+    assert!(Weights::open_packed(&dir.0, "bad.safetensors").is_err());
+    Ok(())
+}

@@ -184,6 +184,18 @@ pub fn half_to_float(h: u16) -> f32 {
     };
     f32::from_bits(bits)
 }
+/// Packed integer words for model-specific kernels. Never interpreted as floats.
+pub struct PackedU32 {
+    map: Arc<Mapping>,
+    range: std::ops::Range<usize>,
+    pub shape: Vec<usize>,
+}
+impl PackedU32 {
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.map.bytes()[self.range.clone()]
+    }
+}
+
 pub struct Weights {
     tensors: BTreeMap<String, Weight>,
     pub directory: PathBuf,
@@ -222,6 +234,20 @@ impl Weights {
 
     /// Map an explicit verified shard list without consulting a directory index.
     pub fn open_files<'a>(path: &Path, files: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+        Self::map_files(path, files, false).map(|(weights, _)| weights)
+    }
+
+    /// Opt in to packed U32 tensors for a verified mixed floating/quantized shard.
+    pub fn open_packed(path: &Path, file: &str) -> Result<(Self, BTreeMap<String, PackedU32>)> {
+        Self::map_files(path, [file], true)
+    }
+
+    fn map_files<'a>(
+        path: &Path,
+        files: impl IntoIterator<Item = &'a str>,
+        allow_packed: bool,
+    ) -> Result<(Self, BTreeMap<String, PackedU32>)> {
+        let mut packed = BTreeMap::new();
         let mut tensors = BTreeMap::new();
         let mut files = files.into_iter().peekable();
         if files.peek().is_none() {
@@ -245,9 +271,10 @@ impl Weights {
                     continue;
                 }
                 let dtype = match v.get("dtype")?.string()? {
-                    "F32" => DType::F32,
-                    "BF16" => DType::BF16,
-                    "F16" => DType::F16,
+                    "F32" => Some(DType::F32),
+                    "U32" if allow_packed => None,
+                    "BF16" => Some(DType::BF16),
+                    "F16" => Some(DType::F16),
                     d => return Err(invalid(format!("Unsupported dtype {d} for {name}"))),
                 };
                 let shape = v
@@ -267,12 +294,23 @@ impl Weights {
                     .try_fold(1usize, |a, &b| a.checked_mul(b))
                     .ok_or_else(|| invalid("Tensor size overflow"))?;
                 let size = count
-                    .checked_mul(dtype.width())
+                    .checked_mul(dtype.map_or(4, DType::width))
                     .ok_or_else(|| invalid("Tensor bytes overflow"))?;
                 if b < a || b > bytes.len() - data || b - a != size {
                     return Err(invalid(format!("Invalid tensor extent {name}")));
                 }
                 ranges.push((a, b));
+                let Some(dtype) = dtype else {
+                    packed.insert(
+                        name.clone(),
+                        PackedU32 {
+                            map: map.clone(),
+                            range: data + a..data + b,
+                            shape,
+                        },
+                    );
+                    continue;
+                };
                 let w = Weight {
                     map: map.clone(),
                     offset: data + a,
@@ -288,10 +326,13 @@ impl Weights {
                 return Err(invalid("Overlapping safetensors tensors"));
             }
         }
-        Ok(Self {
-            tensors,
-            directory: path.to_owned(),
-        })
+        Ok((
+            Self {
+                tensors,
+                directory: path.to_owned(),
+            },
+            packed,
+        ))
     }
     /// Share immutable mappings under a prefix, with that prefix stripped.
     pub fn submodule(&self, prefix: &str) -> Self {

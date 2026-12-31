@@ -1,0 +1,24 @@
+# case	batch	seconds	mode	sampler	steps	scale	abc	no_end
+solo	1	2	whole	euler	2	1	0	0
+duet	2	4	whole	midpoint	4	1	0	0
+trio	3	6	whole	ab3	4	1	0	0
+quartet	4	8	whole	euler	4	1	0	0
+guided	1	12	whole	midpoint	4	2	0	0
+queue	5	3	whole	euler	2	1	0	0
+eight	8	2	whole	ab3	3	1	0	0
+sixteen	16	1	whole	euler	2	1	0	0
+score	2	6	whole	midpoint	4	1	1	0
+quality	1	8	whole	midpoint	16	1	1	0
+wide	2	16	whole	euler	8	1.5	0	0
+long	1	30	whole	ab3	15	1	0	0
+fixed	4	4	fixed	euler	4	1	0	0
+default	1	6	stream	midpoint	16	1	1	0
+adaptive	2	16	stream	ab3	4	1	0	0
+overlap	1	36	fixed	midpoint	4	2	0	0
+minute	1	60	stream	euler	4	1	0	0
+ensemble	8	12	whole	euler	4	1	0	0
+multiwindow	4	32	fixed	midpoint	2	1	0	0
+extended	1	120	stream	ab3	4	1	0	0
+exact-overlap	1	36	fixed	midpoint	4	2	0	1
+exact-minute	1	60	stream	euler	4	1	0	1
+exact-extended	1	120	stream	ab3	4	1	0	1

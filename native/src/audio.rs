@@ -81,6 +81,15 @@ fn audio_status(status: i32, operation: &str) -> Result<()> {
     }
 }
 pub fn save_flac(path: impl AsRef<Path>, audio: &Tensor, sample_rate: usize) -> Result<()> {
+    encode_file(path.as_ref(), audio, sample_rate, false)
+}
+
+/// Encode an AAC stream in an MPEG-4 audio container with Core Audio.
+pub fn save_m4a(path: impl AsRef<Path>, audio: &Tensor, sample_rate: usize) -> Result<()> {
+    encode_file(path.as_ref(), audio, sample_rate, true)
+}
+
+fn encode_file(path: &Path, audio: &Tensor, sample_rate: usize, aac: bool) -> Result<()> {
     if audio.rows == 0
         || audio.cols == 0
         || audio.cols > 8
@@ -89,7 +98,7 @@ pub fn save_flac(path: impl AsRef<Path>, audio: &Tensor, sample_rate: usize) -> 
         || !audio.finite()
         || audio.rows.checked_mul(audio.cols) != Some(audio.data.len())
     {
-        return Err(invalid("Invalid FLAC audio shape"));
+        return Err(invalid("Invalid audio shape"));
     }
     let path = std::path::absolute(path)?;
     let name = path.as_os_str().as_bytes();
@@ -106,13 +115,13 @@ pub fn save_flac(path: impl AsRef<Path>, audio: &Tensor, sample_rate: usize) -> 
     }
     let mut output = StreamDescription {
         rate: sample_rate as f64,
-        format: fourcc(b"flac"),
-        flags: 3,
+        format: fourcc(if aac { b"aac " } else { b"flac" }),
+        flags: if aac { 0 } else { 3 },
         bytes_per_packet: 0,
         frames_per_packet: 0,
         bytes_per_frame: 0,
         channels: audio.cols as u32,
-        bits: 24,
+        bits: if aac { 0 } else { 24 },
         reserved: 0,
     };
     let mut size = std::mem::size_of::<StreamDescription>() as u32;
@@ -129,13 +138,13 @@ pub fn save_flac(path: impl AsRef<Path>, audio: &Tensor, sample_rate: usize) -> 
         unsafe {
             CFRelease(url);
         }
-        return audio_status(status, "FLAC format");
+        return audio_status(status, "output format");
     }
     let mut file = std::ptr::null_mut();
     let status = unsafe {
         ExtAudioFileCreateWithURL(
             url,
-            fourcc(b"flac"),
+            fourcc(if aac { b"m4af" } else { b"flac" }),
             &output,
             std::ptr::null(),
             1,
@@ -181,7 +190,7 @@ pub fn save_flac(path: impl AsRef<Path>, audio: &Tensor, sample_rate: usize) -> 
             };
             audio_status(
                 unsafe { ExtAudioFileWrite(file, count as u32, &buffers) },
-                "FLAC encode",
+                "audio encode",
             )?;
         }
         Ok(())
@@ -193,15 +202,24 @@ pub fn save_flac(path: impl AsRef<Path>, audio: &Tensor, sample_rate: usize) -> 
 
 /// Core Audio decodes and converts to interleaved mono floating point PCM.
 pub fn read_mono(path: &Path, rate: u32, limit: Option<usize>) -> Result<Vec<f32>> {
-    Ok(decode_mono(path, Some(rate), limit)?.0)
+    Ok(decode_pcm(path, Some((rate, 1)), limit)?.0)
 }
 
 /// Decode at the original rate and average channels before model-specific resampling.
 pub fn read_mono_at_source_rate(path: &Path) -> Result<(Vec<f32>, u32)> {
-    decode_mono(path, None, None)
+    decode_pcm(path, None, None)
 }
 
-fn decode_mono(path: &Path, rate: Option<u32>, limit: Option<usize>) -> Result<(Vec<f32>, u32)> {
+/// Interleaved floating-point stereo. The optional limit counts sample frames.
+pub fn read_stereo(path: &Path, rate: u32, limit: Option<usize>) -> Result<Tensor> {
+    let samples = decode_pcm(path, Some((rate, 2)), limit)?.0;
+    Tensor::from_vec(samples.len() / 2, 2, samples)
+}
+fn decode_pcm(
+    path: &Path,
+    rate: Option<(u32, u32)>,
+    limit: Option<usize>,
+) -> Result<(Vec<f32>, u32)> {
     let path = path.canonicalize()?;
     let name = path.as_os_str().as_bytes();
     let url = unsafe {
@@ -220,8 +238,9 @@ fn decode_mono(path: &Path, rate: Option<u32>, limit: Option<usize>) -> Result<(
     unsafe { CFRelease(url) };
     audio_status(status, "open input")?;
     let result = (|| {
-        let (rate, channels) = if let Some(rate) = rate {
-            (rate as f64, 1)
+        let stereo = rate.is_some_and(|(_, n)| n == 2);
+        let (rate, channels) = if let Some((rate, channels)) = rate {
+            (rate as f64, channels)
         } else {
             let mut source = StreamDescription::default();
             let mut size = size_of::<StreamDescription>() as u32;
@@ -261,13 +280,15 @@ fn decode_mono(path: &Path, rate: Option<u32>, limit: Option<usize>) -> Result<(
                     (&client as *const StreamDescription).cast(),
                 )
             },
-            "mono conversion",
+            "PCM conversion",
         )?;
         let mut samples = Vec::new();
         let mut block = vec![0f32; 65536];
         let limit = limit.unwrap_or(usize::MAX);
-        while samples.len() < limit {
-            let mut count = (limit - samples.len()).min(block.len() / channels as usize) as u32;
+        let stride = if stereo { 2 } else { 1 };
+        while samples.len() / stride < limit {
+            let mut count =
+                (limit - samples.len() / stride).min(block.len() / channels as usize) as u32;
             let mut list = AudioBufferList {
                 count: 1,
                 buffer: AudioBuffer {
@@ -283,8 +304,8 @@ fn decode_mono(path: &Path, rate: Option<u32>, limit: Option<usize>) -> Result<(
             if count == 0 {
                 break;
             }
-            if channels == 1 {
-                samples.extend_from_slice(&block[..count as usize]);
+            if channels == 1 || stereo {
+                samples.extend_from_slice(&block[..count as usize * stride]);
             } else {
                 samples.extend(
                     block[..count as usize * channels as usize]

@@ -45,9 +45,28 @@ fn source_rate_preserves_rate_and_averages_channels() -> Result<()> {
     let path = dir.0.join("stereo.flac");
     let input = Tensor::from_vec(32769, 2, [0.5, -0.25].repeat(32769))?;
     save_flac(&path, &input, 44100)?;
+    let stereo = read_stereo(&path, 44100, Some(32768))?;
+    assert_eq!(stereo.data, input.data[..65536]);
     let (samples, rate) = read_mono_at_source_rate(&path)?;
     assert_eq!(rate, 44100);
     assert_eq!(samples.len(), 32769);
     assert!(samples.iter().all(|v| (v - 0.125).abs() < 1e-6));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the macOS Core Audio codec service"]
+fn aac_stereo_round_trip() -> Result<()> {
+    let dir = TestDir::new();
+    let path = dir.0.join("stereo.m4a");
+    let input = Tensor::from_vec(
+        48000,
+        2,
+        (0..96000).map(|i| (i as f32 * 0.05).sin() * 0.25).collect(),
+    )?;
+    save_m4a(&path, &input, 48000)?;
+    let decoded = read_stereo(&path, 48000, None)?;
+    assert_eq!((decoded.rows, decoded.cols), (48000, 2));
+    assert!(decoded.finite() && decoded.data.iter().any(|v| v.abs() > 0.1));
     Ok(())
 }

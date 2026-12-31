@@ -9,11 +9,13 @@ Shared macOS operations for the [maximum_ai workspace](../README.md). This libra
 | [checkpoint](src/checkpoint.rs) | Memory-mapped safetensors, shard lists, tensor shapes and FP32, FP16 and BF16 data |
 | [gguf](src/gguf.rs) | GGUF metadata and tensors with optional packed Q8_0 retention |
 | [wav](src/wav.rs) | Strict 16 kHz mono PCM16 and float32 WAV input for speech recognizers |
-| [audio](src/audio.rs) | Core Audio decoding, mono resampling and FLAC output |
+| [audio](src/audio.rs) | Core Audio decoding, mono and interleaved stereo resampling, and FLAC and AAC/M4A output |
 | [icu](src/icu.rs) | NFC normalization and regular expression matching for YuE2, Qwen3-TTS, Qwen Image and MiniMax H3 |
 | [json](src/json.rs) | Parsing, validation and serialization of JSON data |
 
 Use [checkpoints](../checkpoints/README.md) to resolve and verify a snapshot before you call `Weights::open`. The loader maps the files in the verified directory. A weight view keeps its mapping alive.
+
+For safetensors containing packed U32 data, `Weights::open_packed` returns ordinary floating-point weights and a separate map of validated U32 views. The model supplies the packing rules. [ACE Music](../ace_music/src/lm.rs) reads the bytes of each affine 4-bit or 8-bit matrix this way. The ordinary loader still rejects U32.
 
 ## Runtime settings
 
