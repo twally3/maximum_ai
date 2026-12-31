@@ -608,7 +608,12 @@ impl Params {
                 g.run(c"sum_mm", m * n / 4, &[parts, m * n / 4], &[&tmp, &y])?;
                 return Ok(y);
             }
-            let short = m <= 128;
+            // The diffusion and text towers keep only packed weights.
+            // Sixteen-row tiles give narrow projections more parallel work
+            // and avoid computing sixteen padded rows on a short final tile.
+            let short = m <= 128
+                || (n <= 2048 || (1..=16).contains(&(m % 32)))
+                    && !self.tensors.contains_key(&format!("{name}.weight"));
             g.run(
                 if short { c"packed_short" } else { c"packed_mm" },
                 m.div_ceil(if short { 16 } else { 32 }) * n,

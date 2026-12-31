@@ -1,5 +1,7 @@
 # ACE Music from caption to mastered WAV
 
+This report records the original Q4 baseline at `9c0b2a6`. See the [Q4, Q8 and BF16 follow-up](PRECISIONS.md) for the optimized implementation, individual trials and Q4 regression checks.
+
 On a 48 GiB M3 Max, Rust delivered **1.320× MLX throughput** across 20 workloads with three seeds each. It finished sooner in **60 of 60 paired runs** and delivered more audio per wall second in each pair. Both used speculative decoding. The smallest median lead was 1.161× for eight two-second songs. The largest was 1.612× for four four-second songs with fixed windows.
 
 Each runtime generated 204 songs. Rust wrote 2,080.52 seconds of audio in 782.70 seconds (2.66× real time). MLX wrote 2,075.00 seconds in 1,030.74 seconds (2.01× real time). Rust used 24.1% less wall time. The [raw timings](end-to-end-results.tsv) include stage times and a list of 25 Hz frame counts per song for each backend.
@@ -70,7 +72,7 @@ From the workspace root with the [verified checkpoints](README.md#reproduction) 
 cargo test --offline --release --locked -p ace_music --lib end_to_end_matrix -- --ignored --nocapture --test-threads=1
 ```
 
-The default runs every row for seeds 42, 1051 and 2060. To run the same set of trials as the report, use the following selectors.
+The default runs every row for seeds 42, 1051 and 2060. Set `ACE_BITS=4` (default), `8` or `16` to select Q4, Q8 or BF16 for both the language model and DSpark. To run the same set of trials as this report, use the following selectors.
 
 ```sh
 export ACE_CASES=$(awk 'NR > 1 && $9 == 0 { print $1 }' ace_music/bench/end-to-end.tsv | paste -sd, -)

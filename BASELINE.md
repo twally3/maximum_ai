@@ -1289,7 +1289,25 @@ The [native implementation](ace_music/README.md) was compared with the
 using [Flash revision 24af681](ace_music/src/releases.rs) on the same M3 Max,
 48 GiB, macOS 27.3.1, rustc 1.100.1 release build. Reference runs used
 Python 3.13, MLX 0.33.0 and mlx-lm 0.32.2 with Winograd convolutions disabled.
-The [end-to-end comparison](ace_music/bench/END_TO_END.md) includes caption
+
+The [optimized end-to-end comparison](ace_music/bench/PRECISIONS.md) measures
+Q4, Q8 and BF16 language models with matching DSpark drafts. Rust had lower
+median wall time and higher median audio throughput in all 20 three-seed
+workloads at each precision. Rust also finished sooner on all nine fixed-length
+controls. The totals below exclude those controls. Q4 uses the archived MLX
+run. Q8 and BF16 use fresh MLX runs.
+
+| Precision | MLX seconds | Rust seconds | Rust / MLX audio throughput | Faster Rust trials |
+| --- | ---: | ---: | ---: | ---: |
+| [Q4](ace_music/bench/end-to-end-q4-repeat.tsv) | 1,030.74 | 774.72 | 1.334× | 60/60 |
+| [Q8](ace_music/bench/end-to-end-q8.tsv) | 1,044.60 | 801.06 | 1.305× | 60/60 |
+| [BF16](ace_music/bench/end-to-end-bf16.tsv) | 1,171.79 | 909.62 | 1.271× | 59/60 |
+
+The BF16 eight-second ABC case with seed 1051 took 16.137 seconds in Rust
+and 15.748 seconds in MLX. Rust's median for this case was 14.117 seconds
+against 16.372 for MLX. Both runtimes wrote eight seconds of audio per trial.
+
+The [original Q4 comparison](ace_music/bench/END_TO_END.md) includes caption
 processing through mastered 24-bit WAV output with both models resident.
 Over 60 paired queues of 1–16 songs and 1–120 seconds per song, Rust
 generated 2,080.52 seconds of audio in 782.70 seconds. MLX generated 2,075.00

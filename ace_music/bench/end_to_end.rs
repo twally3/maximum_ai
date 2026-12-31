@@ -70,13 +70,22 @@ fn benchmark_requests() -> Result<()> {
 #[test]
 #[ignore = "requires cached ACE models and Metal"]
 fn end_to_end_matrix() -> Result<()> {
+    // Model::new validates the precision. The target and DSpark use the
+    // same bit width. Audio precision is independent of the language model.
+    let bits = match env::var("ACE_BITS") {
+        Ok(value) => value.parse()?,
+        Err(env::VarError::NotPresent) => Config::default().bits,
+        Err(error) => return Err(error.into()),
+    };
     let mut model = Model::new(Config {
+        bits,
         draft_text: 7,
         draft_music: 4,
         local_files_only: true,
         ..Default::default()
     })?;
     model.preload()?;
+    println!("ACE_BITS={bits}");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../outputs")
         .join(format!("ace-bench-{}", std::process::id()));

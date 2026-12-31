@@ -910,22 +910,25 @@ kernel void window9(LINEAR) {
     else
         simd_dot<8, 8, true>(p, x, w, sc, z, y, id, lane, shared);
 }
+inline float vector_dot(device const B *x, device const B *w, device const B *sc, device const B *z,
+                        uint base, uint d, uint bits) {
+    float4 a = float4(*(device const bfloat4 *)(x + d)), b = float4(*(device const bfloat4 *)(x + d + 4));
+    if (bits == 8) {
+        float scale = float(sc[(base + d) / 64]), biasv = float(z[(base + d) / 64]);
+        device const uchar4 *packed = (device const uchar4 *)((device const uchar *)w + base + d);
+        return scale * (dot(a, float4(packed[0])) + dot(b, float4(packed[1]))) +
+               biasv * dot(a + b, float4(1));
+    } else {
+        device const bfloat4 *v = (device const bfloat4 *)(w + base + d);
+        return dot(a, float4(v[0])) + dot(b, float4(v[1]));
+    }
+}
 kernel void vector_rows(LINEAR) {
     uint r = id / 32, k = p[1], n = p[2], base = (p[5] + r % n) * k;
     x += (p[6] + r / n) * k;
     float sum = 0;
-    for (uint d = lane * 8; d < k; d += 256) {
-        float4 a = float4(*(device const bfloat4 *)(x + d)), b = float4(*(device const bfloat4 *)(x + d + 4));
-        if (p[3] == 8) {
-            float scale = float(sc[(base + d) / 64]), biasv = float(z[(base + d) / 64]);
-            device const uchar4 *packed = (device const uchar4 *)((device const uchar *)w + base + d);
-            sum += scale * (dot(a, float4(packed[0])) + dot(b, float4(packed[1]))) +
-                   biasv * dot(a + b, float4(1));
-        } else {
-            device const bfloat4 *v = (device const bfloat4 *)(w + base + d);
-            sum += dot(a, float4(v[0])) + dot(b, float4(v[1]));
-        }
-    }
+    for (uint d = lane * 8; d < k; d += 256)
+        sum += vector_dot(x, w, sc, z, base, d, p[3]);
     sum = simd_sum(sum);
     if (!lane)
         y[r] = B(sum);
@@ -941,6 +944,7 @@ inline void bf_window(constant uint *p, device const B *x, device const B *w, de
     simdgroup_float8x8 acc[2 * Tiles];
     for (uint i = 0; i < 2 * Tiles; i++)
         acc[i].thread_elements().xy = float2(0);
+#pragma clang loop unroll_count(2)
     for (uint off = part * 32; off < k; off += 32 * parts) {
         float4 l[Tiles], r[Tiles];
 #pragma clang loop unroll(full)
@@ -992,6 +996,31 @@ kernel void batch_bf(LINEAR) {
 
 // The Markov head chooses each new proposal using the preceding
 // sampled id. Keep the whole chain on the serial Metal queue.
+// A text row of the Markov head depends only on its preceding token.
+// Cache the rounded projection, before adding logits or applying penalties.
+// Check the full token on every hit. Zero denotes a never-written slot.
+inline uint markov_slot(uint token, uint shift) { return (token * 2654435769u) >> shift; }
+kernel void markov_fill(P, device const uint *tokens [[buffer(1)]], device const uint *keys [[buffer(2)]],
+                        OUT(cache, 3), IN(x, 4), IN(w, 5), IN(sc, 6), IN(z, 7), ID, LANE) {
+    uint token = tokens[p[0]], slot = markov_slot(token, p[3]);
+    if (keys[slot] == token + 1)
+        return;
+    // Each SIMD group checks the key once for sixteen output channels.
+    uint first = id / 32 * 16;
+    for (uint row = first; row < min(p[1], first + 16); ++row) {
+        float sum = simd_sum(vector_dot(x, w, sc, z, row * 256, lane * 8, p[2]));
+        if (!lane)
+            cache[slot * p[1] + row] = B(sum);
+    }
+}
+// The serial queue finishes the entire fill before publishing its key.
+kernel void markov_add(P, device const uint *tokens [[buffer(1)]], device uint *keys [[buffer(2)]],
+                       IN(cache, 3), IN(head, 4), device float2 *out [[buffer(5)]], ID) {
+    uint token = tokens[p[0]], slot = markov_slot(token, p[3]);
+    if (!id)
+        keys[slot] = token + 1;
+    out[id] = float2(float(B(float(head[p[2] + id]) + float(cache[slot * p[1] + id]))), id);
+}
 kernel void combine_draft(P, IN(head, 1), IN(markov, 2), device float2 *out [[buffer(3)]], ID) {
     float score = float(B(float(head[p[0] + id]) + float(markov[id])));
     if (p[2] && id < 33 && (p[1] || (id != 0 && id != 2)))
@@ -1042,9 +1071,51 @@ kernel void rank_draft(P, device const float2 *src [[buffer(1)]], device float2 
     if (i < p[1])
         dst[id / 1024 * p[1] + i] = v;
 }
+inline bool higher(float2 a, float2 b) { return a.x > b.x || (a.x == b.x && a.y < b.y); }
+// Merge two descending runs. Pairing opposite ends discards exactly the
+// lower half, then a bitonic merge orders the remaining 32 candidates.
+inline float2 merge32(float2 a, float2 b, uint lane) {
+    b = simd_shuffle_xor(b, 31);
+    if (higher(b, a))
+        a = b;
+#pragma clang loop unroll(full)
+    for (uint d = 16; d; d /= 2) {
+        b = simd_shuffle_xor(a, d);
+        if (higher(b, a) != bool(lane & d))
+            a = b;
+    }
+    return a;
+}
+// Each of four SIMD groups reduces eight runs locally. Only the four
+// winning prefixes need threadgroup memory and a barrier.
+kernel void rank32(P, device const float2 *src [[buffer(1)]], device float2 *dst [[buffer(2)]], ID, LANE) {
+    threadgroup float2 partial[128];
+    uint at = (id / 128) * 1024 + (id % 128);
+    float2 best = float2(-INFINITY, INFINITY);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8; j++, at += 128) {
+        float2 v = at < p[0] ? src[at] : float2(-INFINITY, INFINITY);
+#pragma clang loop unroll(full)
+        for (uint size = 2; size <= 32; size *= 2) {
+#pragma clang loop unroll(full)
+            for (uint d = size / 2; d; d /= 2) {
+                float2 other = simd_shuffle_xor(v, d);
+                if (higher(other, v) != (bool(lane & size) ^ bool(lane & d)))
+                    v = other;
+            }
+        }
+        best = j ? merge32(best, v, lane) : v;
+    }
+    partial[id % 128] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (id % 128 < 32) {
+        float2 x = merge32(best, partial[32 + lane], lane);
+        float2 y = merge32(partial[64 + lane], partial[96 + lane], lane);
+        dst[id / 128 * 32 + lane] = merge32(x, y, lane);
+    }
+}
 // For K above 256, preserve all 1024 sorted entries from each group.
 // Each output finds the partition of its predecessors in two sorted runs.
-inline bool higher(float2 a, float2 b) { return a.x > b.x || (a.x == b.x && a.y < b.y); }
 kernel void merge_draft(P, device const float2 *src [[buffer(1)]], device float2 *dst [[buffer(2)]], ID) {
     uint block = id / 1024 * 2, rank = id % 1024;
     src += block * 1024;

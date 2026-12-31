@@ -1,6 +1,6 @@
 # Flash speculative decoding benchmark
 
-See the [end-to-end comparison](END_TO_END.md) for mastered WAV output and the [batched comparison](BATCHES.md) for 1–4 active songs and queues of up to 16. The measurements below cover individual requests.
+See the [Q4, Q8 and BF16 end-to-end comparison](PRECISIONS.md) for mastered WAV output and the [batched comparison](BATCHES.md) for 1–4 active songs and queues of up to 16. The measurements below cover individual requests.
 
 The [Rust language model](../src/lm.rs) and the [reference MLX runtime](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/bfce8631e4bb70566bf9a6b9f28dfa998af9cfde/acemusic/backend/mlx/lm_runtime.py) both used DSpark on a 48 GiB M3 Max. For 27,200 generated tokens per runtime, total elapsed time was 107.00 s in Rust and 129.35 s in MLX. This is **1.21× throughput** or **17.3% less elapsed time** on this mix. Rust had a lower median in 30 of 30 configurations and was faster on 143 of 150 paired runs.
 

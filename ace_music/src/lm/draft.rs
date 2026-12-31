@@ -7,7 +7,64 @@ use std::collections::VecDeque;
 // All eight positions attend each other, even when a stage requests
 // fewer proposals. Only the output head and target verification shrink.
 const BLOCK: usize = 8;
+
+struct MarkovCache {
+    keys: Buf,
+    values: Buf,
+    width: usize,
+}
+
+impl MarkovCache {
+    const SLOTS: usize = 128;
+    const SHIFT: usize = 32 - Self::SLOTS.ilog2() as usize;
+
+    fn new(g: &Gpu, width: usize) -> Result<Self> {
+        Ok(Self {
+            keys: g.ids(&[0; Self::SLOTS])?,
+            values: g.scratch(Self::SLOTS * width)?,
+            width,
+        })
+    }
+
+    fn combine(
+        &self,
+        g: &Gpu,
+        w: &Params,
+        (tokens, previous): (&Buf, &Buf),
+        head: &Buf,
+        scores: &Buf,
+        [index, offset, n]: [usize; 3],
+    ) -> Result<()> {
+        let matrix = &w["markov_head.markov_w2.weight"];
+        let scales = w.tensors.get("markov_head.markov_w2.scales");
+        let biases = w.tensors.get("markov_head.markov_w2.biases");
+        let bits = if scales.is_some() { 8 } else { 16 };
+        assert!(n <= self.width);
+        g.run(
+            c"markov_fill",
+            self.width.div_ceil(16) * 32,
+            &[index, self.width, bits, Self::SHIFT],
+            &[
+                tokens,
+                &self.keys,
+                &self.values,
+                previous,
+                matrix,
+                scales.unwrap_or(matrix),
+                biases.unwrap_or(matrix),
+            ],
+        )?;
+        g.run(
+            c"markov_add",
+            n,
+            &[index, self.width, offset, Self::SHIFT],
+            &[tokens, &self.keys, &self.values, head, scores],
+        )
+    }
+}
+
 pub(super) struct Drafter {
+    cache: Option<MarkovCache>,
     w: Params,
     pub text: usize,
     pub music: usize,
@@ -45,7 +102,19 @@ impl Drafter {
         if bits == 16 {
             w.pack(g, true)?;
         }
-        Ok(Self { w, text, music })
+        // The plan vocabulary contains the entire score vocabulary.
+        // One bounded cache serves all text stages and batch rows.
+        let cache = if bits != 4 && text != 0 {
+            Some(MarkovCache::new(g, MUSIC)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            w,
+            text,
+            music,
+            cache,
+        })
     }
     fn norm(&self, g: &Gpu, x: &Buf, m: usize, name: &str) -> Result<Buf> {
         let result = g.scratch(m * 2048)?;
@@ -73,7 +142,11 @@ fn rank<'a>(g: &Gpu, scores: &'a Buf, partial: &'a Buf, n: usize, width: usize) 
     let (mut src, mut dst) = (scores, partial);
     loop {
         let groups = size.div_ceil(1024);
-        g.run(c"rank_draft", groups * 1024, &[size, width], &[src, dst])?;
+        if width == 32 {
+            g.run(c"rank32", groups * 128, &[size], &[src, dst])?;
+        } else {
+            g.run(c"rank_draft", groups * 1024, &[size, width], &[src, dst])?;
+        }
         if width == 1024 {
             let mut blocks = groups;
             while blocks > 1 {
@@ -298,7 +371,8 @@ impl<'a> Generation<'a> {
         count: usize,
         rng: &mut Random,
     ) -> Result<(Buf, Buf)> {
-        let w = &self.draft.as_ref().unwrap().model.w;
+        let draft = self.draft.as_ref().unwrap().model;
+        let w = &draft.w;
         let (base, n) = self.stage.range();
         let past = history.len().min(self.settings.window);
         let mut ids = history[history.len() - past..].to_vec();
@@ -312,13 +386,27 @@ impl<'a> Generation<'a> {
         let partial = g.scratch(n.div_ceil(1024) * width * 4)?;
         for i in 0..count {
             let previous = w.lookup(g, "markov_head.markov_w1", &tokens, [past + i, 1, 256])?;
-            let markov = w.project(g, &previous, [1, 256, n], "markov_head.markov_w2", base, 0)?;
-            g.run(
-                c"combine_draft",
-                n,
-                &[(offset + i) * n, self.no_end as usize, base],
-                &[head, &markov, &scores],
-            )?;
+            if base == 0
+                && let Some(cache) = &draft.cache
+            {
+                cache.combine(
+                    g,
+                    w,
+                    (&tokens, &previous),
+                    head,
+                    &scores,
+                    [past + i, (offset + i) * n, n],
+                )?;
+            } else {
+                let markov =
+                    w.project(g, &previous, [1, 256, n], "markov_head.markov_w2", base, 0)?;
+                g.run(
+                    c"combine_draft",
+                    n,
+                    &[(offset + i) * n, self.no_end as usize, base],
+                    &[head, &markov, &scores],
+                )?;
+            }
             // The anchor is already the last token of history. Keep its
             // duplicate out of the repetition window.
             let len = (past + i).min(self.settings.window);
@@ -818,6 +906,94 @@ fn device_proposals_match_cpu_sampling() -> Result<()> {
         for (v, (id, cdf)) in actual.iter().zip(expected.best) {
             assert_eq!(f32::from_bits(v[1]) as usize, id);
             assert!((f32::from_bits(v[0]) - cdf).abs() < 1e-4 * cdf);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Metal"]
+fn cached_markov_matches_projection() -> Result<()> {
+    let g = Gpu::new()?;
+    // Zero and 89 collide in the 128-slot cache. Include both hits and
+    // evictions, different head rows and a shorter score vocabulary.
+    let ids = [0, 0, 89, 0, 7, 89, 89];
+    let tokens = g.ids(&ids)?;
+    let mut rng = Random::new(234);
+    let width = 273;
+    let head = g.bf(&(0..width * ids.len())
+        .map(|_| rng.normal())
+        .collect::<Vec<_>>())?;
+    let inputs = (0..=89)
+        .map(|_| g.bf(&(0..256).map(|_| rng.normal()).collect::<Vec<_>>()))
+        .collect::<Result<Vec<_>>>()?;
+    let bytes = (0..width * 256)
+        .flat_map(|_| {
+            let bits = native::tensor::round_bf16(rng.normal()).to_bits();
+            ((bits >> 16) as u16).to_ne_bytes()
+        })
+        .collect::<Vec<_>>();
+    let name = "markov_head.markov_w2";
+    for bits in [8, 16] {
+        let cache = MarkovCache::new(&g, width)?;
+        let mut w = Params::default();
+        if bits == 8 {
+            w.quantize(&g, name, &bytes, bits)?;
+        } else {
+            w.tensors
+                .insert(format!("{name}.weight"), g.upload(&bytes)?);
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            let previous = &inputs[id];
+            let n = width - (i % 2) * 33;
+            let offset = i * width;
+            let expected = g.scratch(n * 4)?;
+            let actual = g.scratch(n * 4)?;
+            let raw = w.project(&g, previous, [1, 256, n], name, 0, 0)?;
+            g.run(
+                c"combine_draft",
+                n,
+                &[offset, 0, 0],
+                &[&head, &raw, &expected],
+            )?;
+            cache.combine(&g, &w, (&tokens, previous), &head, &actual, [i, offset, n])?;
+            assert_eq!(
+                g.read_u32(&actual, n * 2)?,
+                g.read_u32(&expected, n * 2)?,
+                "{bits}-bit proposal {i}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Metal"]
+fn rank32_preserves_ties_across_groups() -> Result<()> {
+    let g = Gpu::new()?;
+    for n in [32, 33, 1023, 1024, 1025, END, MUSIC] {
+        let values: Vec<_> = (0..n)
+            .map(|i| native::tensor::round_bf16(((i * 179 + 119) % 1047) as f32 / 32. - 8.))
+            .collect();
+        let src = g.bf(&values)?;
+        let zeros = g.bf(&vec![0.; n])?;
+        let scores = g.scratch(n * 4)?;
+        g.run(c"combine_draft", n, &[0, 0, 0], &[&src, &zeros, &scores])?;
+        let partial = g.scratch(n.div_ceil(1024) * 32 * 4)?;
+        let sorted = rank(&g, &scores, &partial, n, 32)?;
+        let mut expected: Vec<_> = (0..n).collect();
+        expected.sort_by(|&i, &j| values[j].total_cmp(&values[i]));
+        for (pair, &i) in g
+            .read_u32(sorted, 64)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(&expected)
+        {
+            assert_eq!(f32::from_bits(pair[1]) as usize, i);
+            assert_eq!(f32::from_bits(pair[0]), values[i]);
         }
     }
     Ok(())
