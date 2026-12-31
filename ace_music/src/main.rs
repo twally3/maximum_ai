@@ -1003,11 +1003,7 @@ mod cli {
                 }
             }
             "encode" | "filter" => {
-                let pcm =
-                    native::audio::read_stereo(&audio.unwrap(), RATE as u32, Some(600 * RATE + 1))?;
-                if pcm.rows > 600 * RATE {
-                    return Err(invalid("Recording exceeds 600 seconds"));
-                }
+                let pcm = read_audio(audio.unwrap())?;
                 if cmd == "filter" {
                     samples = Some(pcm);
                 } else if latent_only {
@@ -1051,11 +1047,7 @@ mod cli {
                     a -= 1;
                     frames += 1;
                 }
-                let source = audio
-                    .map(|path| {
-                        native::audio::read_stereo(&path, RATE as u32, Some(600 * RATE + 1))
-                    })
-                    .transpose()?;
+                let source = audio.map(read_audio).transpose()?;
                 r.next_line = next_line.unwrap_or(0);
                 let song = model.edit_with_audio(
                     &r,
@@ -1119,11 +1111,7 @@ mod cli {
                         let song = if let Some((path, source)) = retained {
                             let base = read_latent(path.to_string_lossy().into_owned())?;
                             let pcm = if let Some(source) = source {
-                                native::audio::read_stereo(
-                                    &source,
-                                    RATE as u32,
-                                    Some(600 * RATE + 1),
-                                )?
+                                read_audio(source)?
                             } else {
                                 model.decode(&base)?
                             };

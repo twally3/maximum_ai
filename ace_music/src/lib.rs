@@ -252,6 +252,12 @@ pub fn validate_tokens(ids: &[usize]) -> Result<()> {
     }
     Ok(())
 }
+/// Decode up to ten minutes of audio as 48 kHz interleaved stereo for Flash.
+/// Use this for file inputs to `Model::encode` and `Model::encode_latent`.
+pub fn read_audio(path: impl AsRef<std::path::Path>) -> Result<Tensor> {
+    native::audio::read_stereo_polyphase(path.as_ref(), RATE as u32, 600)
+}
+
 #[cfg(feature = "covers")]
 pub fn transcribe(
     path: impl AsRef<std::path::Path>,

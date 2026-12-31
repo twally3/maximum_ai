@@ -136,7 +136,9 @@ target/release/ace_music export-score outputs/verse/score.abc -o outputs/verse/m
 
 ### Importing recordings
 
-Core Audio converts supported inputs to 48 kHz stereo. Files can be up to ten minutes. Use recordings you have permission to process. These examples reuse the quick start output.
+Core Audio decodes files at their original sample rate. ACE duplicates mono or keeps the first two channels, then uses a [Rust polyphase filter](../native/src/audio/polyphase.rs) to match upstream SciPy resampling to 48 kHz. Files already at 48 kHz skip the filter. The CLI and library use this path for imports and voice and style references. Call `ace_music::read_audio(path)` to prepare a file for `Model::encode` or `Model::encode_latent`.
+
+Files can be up to ten minutes. Use recordings you have permission to process. These examples reuse the quick start output.
 
 ```sh
 ace=target/release/ace_music
@@ -155,7 +157,7 @@ ace=target/release/ace_music
 
 To cache a style or voice for repeated use, run `target/release/ace_music reference outputs/ace/song.wav --as style --save outputs/style` and pass `--style outputs/style`. For an isolated vocal use `--as voice`, optionally with `--start SEC` and `--lyrics-file WORDS`, then pass the saved directory to `--voice`. Omit the words to run local speech recognition. Provide an isolated track for automatic vocal references.
 
-The tokenizer uses the caption “Solo singing voice, a cappella, no instruments” with the clip's words for voice references and “A song” without lyrics for style references. To apply these captions to a reference cached with an earlier version, run `reference` again on the source recording and save to a new directory.
+The tokenizer uses the caption “Solo singing voice, a cappella, no instruments” with the clip's words for voice references and “A song” without lyrics for style references. Cached references keep their existing tokens and latents. To apply the current resampling and captions, run `reference` again on the source recording and save to a new directory.
 
 ### Saving progress
 

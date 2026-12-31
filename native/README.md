@@ -13,6 +13,8 @@ Shared macOS operations for the [maximum_ai workspace](../README.md). This libra
 | [icu](src/icu.rs) | NFC normalization and regular expression matching for YuE2, Qwen3-TTS, Qwen Image and MiniMax H3 |
 | [json](src/json.rs) | Parsing, validation and serialization of JSON data |
 
+`audio::read_mono` and `audio::read_stereo` use Core Audio for rate conversion. ACE Music opts into `audio::read_stereo_polyphase` for source-rate decoding followed by [SciPy-compatible stereo resampling](src/audio/polyphase.rs). The filter runs only when the rates differ.
+
 Use [checkpoints](../checkpoints/README.md) to resolve and verify a snapshot before you call `Weights::open`. The loader maps the files in the verified directory. A weight view keeps its mapping alive.
 
 For safetensors containing packed U32 data, `Weights::open_packed` returns ordinary floating-point weights and a separate map of validated U32 views. The model supplies the packing rules. [ACE Music](../ace_music/src/lm.rs) reads the bytes of each affine 4-bit or 8-bit matrix this way. The ordinary loader still rejects U32.

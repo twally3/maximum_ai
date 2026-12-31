@@ -1,5 +1,8 @@
 use crate::{Result, invalid, tensor::Tensor};
 use std::{ffi::c_void, os::unix::ffi::OsStrExt, path::Path};
+
+mod polyphase;
+
 #[repr(C)]
 #[derive(Default)]
 struct StreamDescription {
@@ -202,24 +205,36 @@ fn encode_file(path: &Path, audio: &Tensor, sample_rate: usize, aac: bool) -> Re
 
 /// Core Audio decodes and converts to interleaved mono floating point PCM.
 pub fn read_mono(path: &Path, rate: u32, limit: Option<usize>) -> Result<Vec<f32>> {
-    Ok(decode_pcm(path, Some((rate, 1)), limit)?.0)
+    Ok(decode_pcm(path, Decode::Convert(rate, 1, limit))?.0)
 }
 
 /// Decode at the original rate and average channels before model-specific resampling.
 pub fn read_mono_at_source_rate(path: &Path) -> Result<(Vec<f32>, u32)> {
-    decode_pcm(path, None, None)
+    decode_pcm(path, Decode::SourceMono)
 }
 
 /// Interleaved floating-point stereo. The optional limit counts sample frames.
 pub fn read_stereo(path: &Path, rate: u32, limit: Option<usize>) -> Result<Tensor> {
-    let samples = decode_pcm(path, Some((rate, 2)), limit)?.0;
+    let samples = decode_pcm(path, Decode::Convert(rate, 2, limit))?.0;
     Tensor::from_vec(samples.len() / 2, 2, samples)
 }
-fn decode_pcm(
-    path: &Path,
-    rate: Option<(u32, u32)>,
-    limit: Option<usize>,
-) -> Result<(Vec<f32>, u32)> {
+
+/// Decode at the file's rate, then apply SciPy-compatible polyphase resampling.
+/// Duplicate mono or take the first two channels. Reject recordings over the limit.
+pub fn read_stereo_polyphase(path: &Path, rate: u32, max_seconds: usize) -> Result<Tensor> {
+    let (samples, source) = decode_pcm(path, Decode::SourceStereo { max_seconds })?;
+    let samples = polyphase::resample(samples, source, rate)?;
+    Tensor::from_vec(samples.len() / 2, 2, samples)
+}
+
+#[derive(Clone, Copy)]
+enum Decode {
+    Convert(u32, u32, Option<usize>),
+    SourceMono,
+    SourceStereo { max_seconds: usize },
+}
+
+fn decode_pcm(path: &Path, mode: Decode) -> Result<(Vec<f32>, u32)> {
     let path = path.canonicalize()?;
     let name = path.as_os_str().as_bytes();
     let url = unsafe {
@@ -238,8 +253,7 @@ fn decode_pcm(
     unsafe { CFRelease(url) };
     audio_status(status, "open input")?;
     let result = (|| {
-        let stereo = rate.is_some_and(|(_, n)| n == 2);
-        let (rate, channels) = if let Some((rate, channels)) = rate {
+        let (rate, channels) = if let Decode::Convert(rate, channels, _) = mode {
             (rate as f64, channels)
         } else {
             let mut source = StreamDescription::default();
@@ -284,8 +298,17 @@ fn decode_pcm(
         )?;
         let mut samples = Vec::new();
         let mut block = vec![0f32; 65536];
-        let limit = limit.unwrap_or(usize::MAX);
-        let stride = if stereo { 2 } else { 1 };
+        let (stride, limit) = match mode {
+            Decode::Convert(_, channels, limit) => (channels as usize, limit.unwrap_or(usize::MAX)),
+            Decode::SourceMono => (1, usize::MAX),
+            Decode::SourceStereo { max_seconds } => {
+                if rate != rate as u32 as f64 {
+                    return Err(invalid("Expected an integer audio sample rate"));
+                }
+                let frames = max_seconds.saturating_mul(rate as usize);
+                (2, frames.saturating_add(1))
+            }
+        };
         while samples.len() / stride < limit {
             let mut count =
                 (limit - samples.len() / stride).min(block.len() / channels as usize) as u32;
@@ -304,8 +327,15 @@ fn decode_pcm(
             if count == 0 {
                 break;
             }
-            if channels == 1 || stereo {
+            if channels as usize == stride {
                 samples.extend_from_slice(&block[..count as usize * stride]);
+            } else if stride == 2 {
+                for frame in
+                    block[..count as usize * channels as usize].chunks_exact(channels as usize)
+                {
+                    samples
+                        .extend_from_slice(&[frame[0], frame.get(1).copied().unwrap_or(frame[0])]);
+                }
             } else {
                 samples.extend(
                     block[..count as usize * channels as usize]
@@ -313,6 +343,11 @@ fn decode_pcm(
                         .map(|frame| frame.iter().sum::<f32>() / channels as f32),
                 );
             }
+        }
+        if let Decode::SourceStereo { max_seconds } = mode
+            && samples.len() / stride == limit
+        {
+            return Err(invalid(format!("Recording exceeds {max_seconds} seconds")));
         }
         Ok((samples, rate as u32))
     })();

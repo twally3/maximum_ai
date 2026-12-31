@@ -1,5 +1,5 @@
 //! Operations on saved compositions that need no models or Metal.
-use ace_music::{RATE, Result, ScoreFormat, Session, encode_score, save_audio};
+use ace_music::{Result, ScoreFormat, Session, encode_score, read_audio, save_audio};
 use native::{
     invalid,
     json::{self, Value},
@@ -102,10 +102,7 @@ pub fn execute(args: &[String]) -> Result<()> {
             } else {
                 src.to_owned()
             };
-            let audio = native::audio::read_stereo(&path, RATE as u32, Some(RATE * 600 + 1))?;
-            if audio.rows > RATE * 600 {
-                return Err(invalid("Recording exceeds 600 seconds"));
-            }
+            let audio = read_audio(&path)?;
             save_audio(dest, &audio, false)
         }
         _ if output.is_some() => Err(invalid("list and show print JSON to stdout")),

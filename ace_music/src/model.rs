@@ -996,10 +996,7 @@ impl Model {
         words: &str,
         start: Option<f64>,
     ) -> Result<Recording> {
-        let x = native::audio::read_stereo(path, RATE as u32, Some(600 * RATE + 1))?;
-        if x.rows > 600 * RATE {
-            return Err(invalid("Recording exceeds 600 seconds"));
-        }
+        let x = read_audio(path)?;
         let range = reference_window(&x, kind, start)?;
         self.encode_passage(x, range, kind, words)
     }
@@ -1008,7 +1005,7 @@ impl Model {
     /// between phrases. Inspect the returned lyrics before reusing the clip.
     #[cfg(feature = "covers")]
     pub fn recognize_voice(&mut self, path: &std::path::Path, start: Option<f64>) -> Result<Voice> {
-        let x = native::audio::read_stereo(path, RATE as u32, Some(600 * RATE + 1))?;
+        let x = read_audio(path)?;
         if !(3 * RATE..=600 * RATE).contains(&x.rows) {
             return Err(invalid("Voice input must be 3–600 seconds"));
         }

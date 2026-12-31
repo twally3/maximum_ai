@@ -70,3 +70,61 @@ fn aac_stereo_round_trip() -> Result<()> {
     assert!(decoded.finite() && decoded.data.iter().any(|v| v.abs() > 0.1));
     Ok(())
 }
+
+#[test]
+fn stereo_polyphase_matches_scipy() -> Result<()> {
+    let input: Vec<f32> = (0..514)
+        .map(|i| ((i * 7 % 31) as f32 - 15.) / 16.)
+        .collect();
+    // SciPy 1.18.1 resample_poly(input.reshape(-1, 2), up, down, axis=0).
+    // Both channels at the first frame, frame 55 and the final zero-padded edge.
+    #[rustfmt::skip]
+    let cases = [
+        (16000, 771, [-0.9380683, -0.5003031, -0.6406347, 0.14026242, 0.29772273, 0.3376404]),
+        (22050, 560, [-0.9381329, -0.50033754, -0.19084522, 0.71937597, 0.18937112, 0.20381878]),
+        (24000, 514, [-0.9379851, -0.50025874, -0.17914644, 0.5185851, 0.4070108, 0.50715137]),
+        (32000, 386, [-0.9380683, -0.5003031, 0.21488951, 1.133497, 0.29772273, 0.3376404]),
+        (44100, 280, [-0.9381329, -0.50033754, -0.047701366, -0.038893703, 0.4454149, 0.63839847]),
+        (44117, 280, [-0.938133, -0.5003376, -0.07829364, -0.06784277, 0.433267, 0.5680229]),
+        (96000, 129, [-0.4928814, -0.14468883, -0.045878556, 0.34393993, -0.03798239, 0.29482183]),
+    ];
+    for (source, len, expected) in cases {
+        let output = polyphase::resample(input.clone(), source, 48000)?;
+        assert_eq!(output.len(), len * 2);
+        let indices = [0, 1, 110, 111, output.len() - 2, output.len() - 1];
+        for (i, value) in indices.into_iter().zip(expected) {
+            let tolerance = if source == 96000 { 2e-7 } else { 0. };
+            assert!(
+                (output[i] - value).abs() <= tolerance,
+                "{source} Hz sample {i}: {} vs {value}",
+                output[i]
+            );
+        }
+    }
+    let ptr = input.as_ptr();
+    let unchanged = polyphase::resample(input, 48000, 48000)?;
+    assert_eq!(unchanged.as_ptr(), ptr);
+    assert!(polyphase::resample(vec![], 0, 48000).is_err());
+    assert!(polyphase::resample(vec![], 16000, 0).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the macOS Core Audio codec service"]
+fn polyphase_decodes_source_channels_and_limits_duration() -> Result<()> {
+    let dir = TestDir::new();
+    let path = dir.0.join("mono.flac");
+    let audio = Tensor::from_vec(16000, 1, vec![0.5; 16000])?;
+    save_flac(&path, &audio, 16000)?;
+    let stereo = read_stereo_polyphase(&path, 48000, 1)?;
+    assert_eq!((stereo.rows, stereo.cols), (48000, 2));
+    assert!(stereo.data.as_chunks::<2>().0.iter().all(|[l, r]| l == r));
+    assert_eq!(stereo.data[0], 0.5003031);
+    let path = dir.0.join("surround.flac");
+    let input = Tensor::from_vec(48001, 3, [0.25, -0.5, 0.75].repeat(48001))?;
+    save_flac(&path, &input, 48000)?;
+    assert!(read_stereo_polyphase(&path, 48000, 1).is_err());
+    let stereo = read_stereo_polyphase(&path, 48000, 2)?;
+    assert_eq!(stereo.data, [0.25, -0.5].repeat(48001));
+    Ok(())
+}
