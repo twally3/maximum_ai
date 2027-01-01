@@ -4,7 +4,8 @@ Run AI models locally on macOS with Rust. The workspace uses the Rust standard l
 
 | Package | What you can do |
 | --- | --- |
-| [ACE Music](https://acemusic.ai) [v1 Flash](ace_music/README.md) | Generate or stream stereo music, work with ABC scores, import recordings, filter hiss and edit sections. |
+| [ACE Music](https://acemusic.ai) [v1 Flash](ace_music/README.md) | Generate or stream stereo music, work with ABC scores, import recordings, [separate stems](ace_music/README.md#stem-separation), filter hiss and edit sections. |
+| [HTDemucs](htdemucs/README.md) | Separate recordings into vocals, drums, bass and other instruments, with optional guitar and piano stems. |
 | [YuE2](yue2/README.md) | Generate a song, edit a score, [cover a recording](yue2/README.md#cover-a-recording) or decode saved latents. |
 | [SheetSage2](sheetsage2/README.md) | Transcribe audio to ABC, MIDI and timed annotations. |
 | [Qwen3-TTS](qwen3_tts/README.md) | Generate or stream speech, clone a voice and encode or decode speech tokens. |
@@ -23,6 +24,7 @@ Run all commands from the workspace root.
 ```sh
 cargo build --workspace --release --locked
 cargo run --release -p ace_music -- --help
+cargo run --release -p htdemucs -- --help
 cargo run --release -p yue2 -- --help
 cargo run --release -p sheetsage2 -- --help
 cargo run --release -p qwen3_tts -- --help
@@ -114,7 +116,7 @@ Run the standard tests without model weights or network access.
 cargo test --offline --locked --workspace --all-targets
 ```
 
-The full suite also exercises Metal, Core Audio and inference. It needs the [ACE Music checkpoints and audio components](ace_music/README.md#checkpoints), the four [YuE2 and SheetSage2 checkpoints](BASELINE.md#reproduce), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the two [Qwen Image pipelines](qwen_image/README.md#checkpoints-and-runtime), both [H3 partitions and all eight adapters](minimax_h3/README.md#checkpoints), the [Nemotron GGUF](nemotron/README.md#checkpoint), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The Qwen Image benchmarks include slow 2K workloads. To skip those, append `--skip benchmark_dit_block --skip benchmark_attention_2k --skip full_resolution`. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
+The full suite also exercises Metal, Core Audio and inference. It needs the [ACE Music checkpoints and audio components](ace_music/README.md#checkpoints), both [HTDemucs checkpoints](htdemucs/README.md#checkpoints-and-license), the four [YuE2 and SheetSage2 checkpoints](BASELINE.md#reproduce), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the two [Qwen Image pipelines](qwen_image/README.md#checkpoints-and-runtime), both [H3 partitions and all eight adapters](minimax_h3/README.md#checkpoints), the [Nemotron GGUF](nemotron/README.md#checkpoint), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The Qwen Image benchmarks include slow 2K workloads. To skip those, append `--skip benchmark_dit_block --skip benchmark_attention_2k --skip full_resolution`. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
 
 ```sh
 cargo test --offline --locked --release --workspace --all-targets -- --include-ignored --test-threads=1

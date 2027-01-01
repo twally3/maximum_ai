@@ -219,6 +219,68 @@ pub fn read_stereo(path: &Path, rate: u32, limit: Option<usize>) -> Result<Tenso
     Tensor::from_vec(samples.len() / 2, 2, samples)
 }
 
+/// Store unnormalized floating point samples. No per-stem gain changes.
+pub fn write_float_wav(path: impl AsRef<Path>, audio: &Tensor, rate: u32) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    if audio.cols != 2 || audio.rows.checked_mul(2) != Some(audio.data.len()) || !audio.finite() {
+        return Err(invalid("Expected finite stereo samples"));
+    }
+    let byte_rate = rate
+        .checked_mul(8)
+        .filter(|&r| r > 0)
+        .ok_or_else(|| invalid("Invalid WAV sample rate"))?;
+    let bytes = u32::try_from(audio.data.len() * 4)?;
+    let size = bytes
+        .checked_add(36)
+        .ok_or_else(|| invalid("WAV too large"))?;
+    use std::{
+        fs,
+        os::unix::fs::OpenOptionsExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = path.as_ref();
+    let tmp = path.with_file_name(format!(
+        ".wav-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| -> Result<()> {
+        let mut f = BufWriter::new(file);
+        f.write_all(b"RIFF")?;
+        f.write_all(&size.to_le_bytes())?;
+        f.write_all(b"WAVEfmt \x10\0\0\0\x03\0\x02\0")?;
+        f.write_all(&rate.to_le_bytes())?;
+        f.write_all(&byte_rate.to_le_bytes())?;
+        f.write_all(b"\x08\0\x20\0data")?;
+        f.write_all(&bytes.to_le_bytes())?;
+        for &v in &audio.data {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        f.flush()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Apply the same polyphase filter as read_stereo_polyphase to interleaved stereo.
+pub fn resample_stereo_polyphase(audio: Tensor, source: u32, target: u32) -> Result<Tensor> {
+    if audio.cols != 2 || audio.rows.checked_mul(2) != Some(audio.data.len()) || !audio.finite() {
+        return Err(invalid("Expected finite stereo samples"));
+    }
+    let samples = polyphase::resample(audio.data, source, target)?;
+    Tensor::from_vec(samples.len() / 2, 2, samples)
+}
+
 /// Decode at the file's rate, then apply SciPy-compatible polyphase resampling.
 /// Duplicate mono or take the first two channels. Reject recordings over the limit.
 pub fn read_stereo_polyphase(path: &Path, rate: u32, max_seconds: usize) -> Result<Tensor> {

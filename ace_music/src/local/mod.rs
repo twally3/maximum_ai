@@ -1,4 +1,4 @@
-//! Operations on saved compositions that need no models or Metal.
+//! Operations on local recordings and saved compositions.
 use ace_music::{Result, ScoreFormat, Session, encode_score, read_audio, save_audio};
 use native::{
     invalid,
@@ -129,3 +129,6 @@ pub fn execute(args: &[String]) -> Result<()> {
         _ => unreachable!(),
     }
 }
+
+#[cfg(feature = "stems")]
+pub mod separate;

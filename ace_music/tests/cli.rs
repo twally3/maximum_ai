@@ -46,6 +46,36 @@ fn validate_import_and_drafting_before_model_access() {
             "strength",
         ),
         (&["tokenize"], "--latent"),
+        (
+            &["plan", "Clouds", "--voice-lyrics", "words.txt"],
+            "--voice-mix",
+        ),
+        (
+            &[
+                "plan",
+                "Clouds",
+                "--voice-mix",
+                "mix.wav",
+                "--voice-auto",
+                "solo.wav",
+            ],
+            "one voice",
+        ),
+        (
+            &[
+                "plan",
+                "Clouds",
+                "--voice-mix",
+                "mix.wav",
+                "--stem-model",
+                "invalid",
+            ],
+            if cfg!(feature = "stems") {
+                "htdemucs"
+            } else {
+                "stems feature"
+            },
+        ),
         (&["plan", "Clouds", "--draft-text", "9"], "Draft lengths"),
         (
             &["generate", "Clouds", "--style-start", "0"],

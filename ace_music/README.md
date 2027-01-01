@@ -134,6 +134,51 @@ target/release/ace_music export-score outputs/verse/score.abc -o outputs/verse/m
 
 [encode_score](src/score/export.rs) exports Flash's single-note voices with meter, fixed tempo, key signature, accidentals, lengths, bar rests, ties and chord labels. The MIDI file uses a tempo track and one melodic channel per voice. MusicXML writes one part per voice. Keep the ABC for richer notation such as simultaneous note groups, repeats, tuplets, decorations or changing meters.
 
+### Stem separation
+
+Use `separate` with a file or a session directory containing `music` or `song`
+audio. It writes 48 kHz stereo float WAVs with the original frame count and
+without listening gain or clipping. Use a separate output directory for each
+recording. Files with the same name are replaced.
+
+```sh
+ace=target/release/ace_music
+"$ace" separate song.wav --out outputs/four --json
+"$ace" separate song.wav --model htdemucs-6s --out outputs/six
+"$ace" separate song.wav --stem vocals --out outputs/solo
+"$ace" reference song.wav --as voice --separate --save outputs/voice
+"$ace" generate "A quiet acoustic ballad" --voice-mix song.wav --voice-lyrics passage.txt \
+  --lyrics-file new-song.txt --out outputs/runs
+```
+
+The default `htdemucs` model extracts vocals, drums, bass and other instruments.
+`htdemucs-6s` also extracts guitar and piano. `--json` reports the model,
+duration, rate, scale, paths, peaks and RMS levels. Use `--backend cpu` for
+separation without Metal. The [standalone CLI](../htdemucs/README.md) exports
+at the model rate of 44.1 kHz. Use its `download` command to cache the selected
+weights before running with `--local-files-only`.
+
+`--voice-mix` isolates the vocals before passage selection. Supply the words
+of the selected passage in `--voice-lyrics` or omit them for Parakeet.
+`--lyrics` and `--lyrics-file` still describe the new song. For `reference
+--as voice --separate`, use `--lyrics-file` for the passage. Use `--voice-start`
+or `reference --start` to choose an offset in seconds. Select the six-stem
+separator with `--stem-model htdemucs-6s`. The separator is released before
+voice encoding. Isolated vocals and prepared references bypass HTDemucs.
+
+Mixed references save a **full-length isolated vocal** and checksum in
+`outputs/ace_music/vocals`. Set `--stem-cache DIR` to choose a private location.
+The cache key includes the source file digest, model revision, variant, backend
+and processing version. Changing the lyrics or passage reuses the vocal.
+Remove the cached WAV and checksum when you no longer need them.
+
+In the library, `stems::separate(mix, config, None, |done, total| {})` takes
+a 48 kHz stereo tensor and returns all named tracks. Pass `Some("vocals")`
+to reconstruct just the voice. Set `request.voice` to
+`Some(model.voice_from_mix(path, words, start, &stems::VoiceOptions::default())?)`
+to use a mixture. Pass `None` for automatic words or `Some("…")` for manual
+lyrics. `Model::voice_from_audio` takes an isolated recording.
+
 ### Importing recordings
 
 Core Audio decodes files at their original sample rate. ACE duplicates mono or keeps the first two channels, then uses a [Rust polyphase filter](../native/src/audio/polyphase.rs) to match upstream SciPy resampling to 48 kHz. Files already at 48 kHz skip the filter. The CLI and library use this path for imports and voice and style references. Call `ace_music::read_audio(path)` to prepare a file for `Model::encode` or `Model::encode_latent`.
@@ -155,7 +200,7 @@ ace=target/release/ace_music
 - `--voice-audio FILE WORDS` takes an **isolated vocal** and the UTF-8 lyrics of the clip. It selects a passage ending at a pause. `--voice-auto FILE` uses [Parakeet](../parakeet/README.md) word times to guide selection and writes the recognized words to `voice.txt` with `--save` or `--out`. `--lyrics-audio FILE` transcribes the lyrics for the new song. Inspect the lines before generating with `target/release/ace_music lyrics --audio vocals.wav --json`. The JSON includes start and end times in milliseconds. Omit `--json` for plain text. Check the result, especially with singing or backing instruments.
 - Supply at least three seconds. `--voice-start SEC` and `--style-start SEC` override automatic starts. Each reference is aligned to frame pairs with short fades and 26 silent frames. Use [reference_window](src/reference.rs) to inspect sample bounds.
 
-To cache a style or voice for repeated use, run `target/release/ace_music reference outputs/ace/song.wav --as style --save outputs/style` and pass `--style outputs/style`. For an isolated vocal use `--as voice`, optionally with `--start SEC` and `--lyrics-file WORDS`, then pass the saved directory to `--voice`. Omit the words to run local speech recognition. Provide an isolated track for automatic vocal references.
+To cache a style or voice for repeated use, run `target/release/ace_music reference outputs/ace/song.wav --as style --save outputs/style` and pass `--style outputs/style`. For an isolated vocal use `--as voice`, optionally with `--start SEC` and `--lyrics-file WORDS`, then pass the saved directory to `--voice`. Omit the words to run local speech recognition. Use `--separate` if the voice is part of a mix.
 
 The tokenizer uses the caption “Solo singing voice, a cappella, no instruments” with the clip's words for voice references and “A song” without lyrics for style references. Cached references keep their existing tokens and latents. To apply the current resampling and captions, run `reference` again on the source recording and save to a new directory.
 
@@ -262,13 +307,15 @@ Local `--lora FILE SHA256 SCALE` and `--dit-lora FILE SHA256 SCALE` accept one s
 cargo test --offline --locked -p ace_music
 cargo test --offline --locked -p ace_music --no-default-features
 cargo test --offline --locked -p ace_music --no-default-features --features covers
+cargo test --offline --locked -p ace_music --no-default-features --features stems
+cargo test --offline --locked -p ace_music --no-default-features --features metal,stems
 cargo test --offline --locked -p ace_music --no-default-features --features metal
 # Cache the default model and optional recording components on a Metal Mac
 cargo run --release --locked -p ace_music -- download --audio-models
 cargo test --offline --locked --release -p ace_music --lib -- --ignored --skip speculative_matrix --skip end_to_end_matrix --nocapture --test-threads=1
 ```
 
-Default features are `metal` and `covers`. Disable defaults and enable only `metal` to omit SheetSage2 and Parakeet. Without Metal the crate still provides option validation, formats and audio output. The [inference baseline](../BASELINE.md#ace-music-v1-flash) records numerical comparisons and remaining speed differences with the [MLX reference](https://github.com/ACE-Music/ACE-Music-V1-Flash/tree/bfce8631e4bb70566bf9a6b9f28dfa998af9cfde).
+Default features are `metal`, `covers` and `stems`. Use `--no-default-features --features metal,covers` to omit HTDemucs. Use `metal,stems` for separation and manual voice lyrics without Parakeet or SheetSage2. Use `metal` alone to omit all three optional models. Without Metal the crate still provides option validation, formats and audio output. The [inference baseline](../BASELINE.md#ace-music-v1-flash) records numerical comparisons and remaining speed differences with the [MLX reference](https://github.com/ACE-Music/ACE-Music-V1-Flash/tree/bfce8631e4bb70566bf9a6b9f28dfa998af9cfde).
 
 Equal seeds across implementations can produce different music because the sampler and loop initialization have different random streams. For unspecified vocal language, the port uses the macOS language recognizer on lyrics without section tags and falls back to English if recognition fails. This can differ from the reference classifier. The CLI and library support local queues with up to four active songs. The port omits the resident service's live controls, the external audio.cpp model catalog, automatic stem separation and video export. Audio export supports WAV, FLAC and M4A. The service’s MP3, Vorbis and Opus encoders are absent. Parakeet provides word recognition in place of the external ASR tools. Trained user LoRAs and ten-minute renders remain unverified.
 

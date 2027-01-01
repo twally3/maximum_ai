@@ -1,5 +1,5 @@
 [workspace]
-members = ["ace_music", "checkpoints", "minimax_h3", "native", "nemotron", "parakeet", "qwen3_tts", "qwen_image", "sheetsage2", "yue2"]
+members = ["ace_music", "checkpoints", "htdemucs", "minimax_h3", "native", "nemotron", "parakeet", "qwen3_tts", "qwen_image", "sheetsage2", "yue2"]
 resolver = "3"
 
 [workspace.package]
@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 checkpoints = { path = "checkpoints" }
 native = { path = "native", default-features = false }
+htdemucs = { path = "htdemucs", default-features = false }
 sheetsage2 = { path = "sheetsage2", default-features = false }
 parakeet = { path = "parakeet", default-features = false }
 

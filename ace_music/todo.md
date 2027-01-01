@@ -6,9 +6,8 @@ This list applies to the [Rust library and command-line interface](README.md) fo
 The reference is ACE Music V1 Flash, revision `bfce8631e4bb70566bf9a6b9f28dfa998af9cfde`.
 The web application, desktop application, and network service are outside the scope of this work.
 
-Task 12 is the only task that needs a new model.
-This model separates the voice from a mixed recording.
-The other tasks use existing models, software changes, or adapter files that the user supplies.
+Task 12 is complete.
+The remaining tasks use existing models, software changes, or adapter files that the user supplies.
 
 1. Follow the [workspace instructions](../CONTRIBUTING.md).
 2. Do the work in each applicable task.
@@ -308,7 +307,7 @@ Check the bar boundaries in MusicXML.
 
 ## Separate model
 
-### 12. Separate the voice from a recording
+### 12. Separate the voice from a recording (complete)
 
 **Purpose**
 
@@ -316,18 +315,20 @@ Let the user select a mixed recording as a voice reference.
 
 **Current operation**
 
-Flash needs an isolated vocal track for this procedure.
+[HTDemucs](../htdemucs/README.md) separates the voice from the other sounds.
+Use [`--voice-mix`](README.md#stem-separation) for a mixed recording.
+Use `--voice-audio` or `--voice-auto` for an isolated voice.
 The [reference code](src/reference.rs) can select a passage from that track.
 [Parakeet](../parakeet/README.md) can supply the words if the user does not supply them.
 
 **Work**
 
-1. [ ] Implement a separation model in a separate workspace crate.
-2. [ ] Use HTDemucs as the first candidate.
-3. [ ] Record the model revision, file digests, and license.
-4. [ ] Connect the vocal output to the existing procedure for voice references.
-5. [ ] Use the saved vocal track again if the source and the separation model stay the same.
-6. [ ] Bypass separation when the user supplies an isolated vocal track.
+1. [x] Implement a separation model in a separate workspace crate.
+2. [x] Use HTDemucs as the first candidate.
+3. [x] Record the model revision, file digests, and license.
+4. [x] Connect the vocal output to the existing procedure for voice references.
+5. [x] Use the saved vocal track again if the source and the separation model stay the same.
+6. [x] Bypass separation when the user supplies an isolated vocal track.
 
 **Check**
 
@@ -335,6 +336,8 @@ Use a test recording with separate vocal and instrument tracks.
 Compare the separated voice with the original vocal track.
 Check the timing of the words in the selected passage.
 Check that ordinary song generation works without the separation model.
+
+See the [test results](../BASELINE.md#htdemucs).
 
 ## Verification
 

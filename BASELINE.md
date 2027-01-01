@@ -1429,3 +1429,147 @@ little-endian float32 in row-major order. With `ACE_LONG=1`, prepend
   latent without caption or lyrics. The test includes codes for the original
   recording. Without these files the tests use built-in MLX samples from
   a stereo sine wave and the codes for a sine latent.
+
+## HTDemucs
+
+The [standalone Rust separator](htdemucs/README.md) and
+[audio.cpp](https://github.com/0xShug0/audio.cpp/tree/b677fc9b75177cc4cafb23a0912c0668f74039ee)
+used the same [pinned Q8_0 GGUFs](htdemucs/src/releases.rs). Both ran in release
+mode on an Apple M3 Max with 48 GiB of memory, macOS 27.3.1 and Rust 1.100.1.
+The reference used GGML Metal and Accelerate, with OpenMP disabled as in its
+[macOS release build](https://github.com/0xShug0/audio.cpp/blob/b677fc9b75177cc4cafb23a0912c0668f74039ee/.github/workflows/release.yml#L153-L161).
+
+Each pair starts a new process for each implementation. The model files and
+system shader caches were warm. Times are seconds. Separation compares
+`metrics.wall_ms` with the Rust window loop, including analysis, inference,
+synthesis and overlap. Total measures wall time from process launch to exit,
+including model loading, decoding and all float WAV writes. Speedup uses
+separation time. The last column shows the lowest signal-to-error ratio in
+dB across all tracks relative to the audio.cpp **CPU** outputs for that input.
+The final Rust Metal rerun after atomic WAV publication matched all 80
+previously measured tracks byte for byte.
+
+The inputs were stereo 44.1 kHz PCM16 WAVs. The 2 s and 7.8 s clips are
+prefixes of a 10 s ACE render. The 30 s and 60 s clips repeat that render.
+The 3 s piano and 4 s vocal prompts used separate ACE renders. The 10.72 s
+mix combines recorded speech with synthesized stereo bass tones and noise.
+Repeated material tests overlap and throughput. The inputs do not constitute
+a listening panel or an independent multitrack music dataset.
+
+### Metal
+
+Medians of three runs per row. The reference ran first, Rust first, then the
+reference first. Rust took less time for both separation and total execution
+in all 48 pairs.
+
+| Stems | Input | audio.cpp | Rust | Speedup | Total audio.cpp | Total Rust | Min dB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 2 s | 0.522 | 0.187 | 2.79× | 1.082 | 0.357 | 44.9 |
+| 4 | 3 s piano | 0.509 | 0.173 | 2.94× | 1.092 | 0.353 | 75.4 |
+| 4 | 4 s vocal | 0.507 | 0.178 | 2.85× | 1.094 | 0.356 | 58.4 |
+| 4 | 7.8 s | 1.006 | 0.304 | 3.31× | 1.592 | 0.468 | 64.8 |
+| 4 | 10 s | 0.996 | 0.312 | 3.19× | 1.588 | 0.494 | 65.1 |
+| 4 | 10.72 s mix | 1.008 | 0.327 | 3.08× | 1.596 | 0.513 | 62.3 |
+| 4 | 30 s | 3.028 | 0.848 | 3.57× | 3.605 | 1.049 | 65.1 |
+| 4 | 60 s | 5.513 | 1.507 | 3.66× | 6.134 | 1.735 | 65.0 |
+| 6 | 2 s | 0.953 | 0.168 | 5.67× | 1.072 | 0.297 | 48.6 |
+| 6 | 3 s piano | 0.952 | 0.169 | 5.63× | 1.076 | 0.299 | 56.6 |
+| 6 | 4 s vocal | 0.951 | 0.171 | 5.56× | 1.073 | 0.307 | 51.6 |
+| 6 | 7.8 s | 1.899 | 0.308 | 6.16× | 2.086 | 0.465 | 48.4 |
+| 6 | 10 s | 1.898 | 0.316 | 6.01× | 2.085 | 0.473 | 53.4 |
+| 6 | 10.72 s mix | 1.899 | 0.317 | 5.99× | 2.086 | 0.469 | 44.0 |
+| 6 | 30 s | 5.682 | 0.845 | 6.72× | 6.120 | 1.019 | 51.3 |
+| 6 | 60 s | 10.386 | 1.486 | 6.99× | 10.653 | 1.698 | 52.7 |
+
+### CPU
+
+One run per row. Rust took less time for both measurements in all 16 pairs. These single runs are indicative. Some overlapped other validation work.
+
+| Stems | Input | audio.cpp | Rust | Speedup | Total audio.cpp | Total Rust | Min dB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 2 s | 3.803 | 1.769 | 2.15× | 3.871 | 2.139 | 69.1 |
+| 4 | 3 s piano | 3.790 | 1.785 | 2.12× | 4.125 | 1.899 | 88.4 |
+| 4 | 4 s vocal | 3.804 | 1.802 | 2.11× | 4.126 | 1.934 | 85.6 |
+| 4 | 7.8 s | 7.600 | 3.478 | 2.19× | 7.671 | 3.594 | 85.2 |
+| 4 | 10 s | 7.555 | 3.550 | 2.13× | 7.627 | 3.671 | 86.6 |
+| 4 | 10.72 s mix | 7.629 | 3.658 | 2.09× | 7.705 | 3.779 | 88.4 |
+| 4 | 30 s | 22.533 | 10.594 | 2.13× | 22.615 | 10.744 | 86.5 |
+| 4 | 60 s | 41.357 | 19.417 | 2.13× | 41.455 | 19.600 | 86.7 |
+| 6 | 2 s | 3.244 | 1.653 | 1.96× | 3.308 | 1.744 | 87.2 |
+| 6 | 3 s piano | 3.265 | 1.673 | 1.95× | 3.615 | 1.780 | 85.8 |
+| 6 | 4 s vocal | 3.276 | 1.706 | 1.92× | 3.626 | 1.815 | 79.3 |
+| 6 | 7.8 s | 6.388 | 3.362 | 1.90× | 6.460 | 3.462 | 75.8 |
+| 6 | 10 s | 6.466 | 3.493 | 1.85× | 6.535 | 3.595 | 76.2 |
+| 6 | 10.72 s mix | 6.474 | 3.425 | 1.89× | 6.544 | 3.527 | 70.6 |
+| 6 | 30 s | 19.610 | 10.197 | 1.92× | 19.699 | 10.532 | 76.0 |
+| 6 | 60 s | 36.449 | 18.620 | 1.96× | 36.603 | 18.828 | 76.9 |
+
+### Signal checks
+
+Signal-to-error ratio is `10 log10(sum(reference²) / sum((test − reference)²))`
+over both channels with no time shift or gain adjustment. Rust Metal achieved
+at least 43.96 dB and Rust CPU at least 69.08 dB against audio.cpp CPU.
+Against audio.cpp Metal directly, the weakest match was 14.41 dB on a
+quiet six-stem drum output. The audio.cpp CPU and Metal versions also differed by 14.41 dB on that track. The largest RMS difference over all tracks was
+−81.77 dBFS. Vocal agreement was at least 38.09 dB. The two Metal backends'
+reconstruction ratios for the sum of the stems against the mix differed by
+less than 0.03 dB. These comparisons measure numerical agreement. The CPU
+result is a reference calculation and can itself contain separation errors.
+
+The clean speech track provided an independent target. Its ratio was 5.66 dB
+before extraction. Both implementations reached 22.65 dB with four stems and
+18.92 dB with six. In the ACE 48 kHz path, Parakeet recognized all 33 words
+identically after case and punctuation normalization. Median absolute change
+in word start time was 0 ms, mean 7.3 ms and maximum 80 ms relative to the
+clean recording. This test does not establish recognition accuracy for singing.
+
+ACE exported all ten tracks, reused the cached vocal, recovered a damaged
+cache file and produced identical reference codes and latents when given the
+same vocal directly. The six-stem path completed a 4 s voice-conditioned
+render with supplied passage lyrics. A Metal-only build without `stems` or
+`covers` completed an ordinary 3 s render. A build with only `stems` exported 48 kHz vocals on the CPU.
+
+### Reproduce the comparison
+
+Build the reference at the revision above in a separate checkout.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAUDIOCPP_MODEL_SET=custom \
+  -DAUDIOCPP_MODELS=htdemucs,htdemucs_6stems -DENGINE_ENABLE_METAL=ON \
+  -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF
+cmake --build build --target audiocpp_cli -j 12
+```
+
+From this workspace, set `cpp` to that `build/bin/audiocpp_cli` executable
+and `input` to a 44.1 kHz stereo PCM16 WAV you may use. Run the following
+commands with both checkpoints cached. Use `--backend metal` on both CLIs
+for GPU timing. Keep the CPU reference files for the numerical test.
+
+```sh
+cargo build --release --offline --locked -p htdemucs
+ht=target/release/htdemucs
+root=models/audio-cpp--audio.cpp-gguf/6cfb9fb92f11caa4c99665eff95f9ed44daad818
+fix=outputs/htdemucs-check
+mkdir -p "$fix/4" "$fix/6"
+cp "$input" "$fix/input.wav"
+for n in 4 6; do
+  family=htdemucs
+  model=htdemucs
+  file=HTDemucs-GGUF/htdemucs-q8_0.gguf
+  if [ "$n" = 6 ]; then
+    family=htdemucs_6stems
+    model=htdemucs-6s
+    file=HTDemucs-6stems-GGUF/htdemucs-6stems-q8_0.gguf
+  fi
+  time "$cpp" --task sep --family "$family" --model "$root/$file" --backend cpu \
+    --audio "$fix/input.wav" --out-dir "$fix/$n" --out-format float32 --metrics
+  time "$ht" separate "$fix/input.wav" --model "$model" --backend cpu \
+    --out "$fix/rust-$n" --local-files-only
+done
+HTDEMUCS_FIXTURES="$fix" cargo test --release --offline --locked -p htdemucs \
+  --lib compare_stems -- --ignored --nocapture
+```
+
+Add `--no-default-features` before `--lib` for a CPU-only Rust comparison.
+For each track the regression test limits mean square error to 0.001 times
+reference mean square plus 1e−10 to accommodate near-silent signals.

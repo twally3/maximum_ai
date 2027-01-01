@@ -39,6 +39,8 @@ mod score;
 #[cfg(feature = "metal")]
 mod section;
 mod session;
+#[cfg(feature = "stems")]
+pub mod stems;
 pub use session::{Session, line_after_edit, lyrics_around_section};
 mod solver;
 mod tempo;

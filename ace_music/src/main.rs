@@ -9,7 +9,9 @@ retake     DIR --at SEC keeps a prefix and regenerates the ending
 replace    DIR --from SEC --to SEC [--length SEC] [--next-line N]
 remix      DIR CAPTION keeps the score and lyrics
 rerender   DIR [--strength N] renders a saved composition again
-reference  FILE --as voice|style [--start SEC] --save DIR
+reference  FILE --as voice|style [--start SEC] [--separate] --save DIR
+separate   FILE_OR_DIR --out DIR [--model htdemucs|htdemucs-6s] [--stem NAME] [--json]
+           --backend auto|cpu|metal        Write 48 kHz float WAVs (stems feature)
 generate   Write a 48 kHz stereo song (alias run)
 batch      FILE.json --out ROOT [--concurrency 1..4] [--stage plan|score|tokens|generate]
 examples   List Flash examples [--json]. Select one with --example ID
@@ -67,6 +69,9 @@ download   Verify and load the selected release [--audio-models]
   -q, --quiet                             Suppress progress on stderr
   --staged                                Release LM before rendering the composition
   --voice-auto FILE --lyrics-audio FILE   Use Parakeet on isolated vocals
+  --voice-mix FILE [--voice-lyrics PATH]  Extract vocals, then use supplied words or Parakeet
+  --stem-model htdemucs|htdemucs-6s       Model for --voice-mix or reference --separate
+  --stem-cache DIR                        Cache vocal WAVs (default outputs/ace_music/vocals)
   --voice-start SEC --style-start SEC     Override automatic clip selection
   --save DIR                              Save plan, ABC, codes and latent as available
   --strength N                            render with --latent for a variation (0,1]
@@ -86,6 +91,12 @@ fn run() -> Result<()> {
     if args.is_empty() || args.iter().any(|s| matches!(s.as_str(), "-h" | "--help")) {
         println!("{HELP}");
         return Ok(());
+    }
+    if args[0] == "separate" {
+        #[cfg(feature = "stems")]
+        return local::separate::run(&args[1..]);
+        #[cfg(not(feature = "stems"))]
+        return Err(invalid("Separation requires the stems feature"));
     }
     if args[0] == "examples" {
         let entries = ace_music::examples()?;
@@ -263,6 +274,10 @@ mod cli {
         let mut root = None;
         let mut lyrics_audio = None;
         let mut voice_audio = None;
+        let mut mixed = false;
+        let mut voice_lyrics = None;
+        let mut stem_model = None;
+        let mut stem_cache = None;
         let mut style_audio = None;
         let mut latent_only = false;
         let mut hiss = if cmd == "filter" { 1f32 } else { 0. };
@@ -344,13 +359,22 @@ mod cli {
                 "--hissyfilter" => hiss = next()?.parse()?,
                 "--style-audio" => style_audio = Some(PathBuf::from(next()?)),
                 "--lyrics-audio" => lyrics_audio = Some(PathBuf::from(next()?)),
-                "--voice-auto" | "--voice-audio" => {
-                    if voice_audio.is_some() {
+                "--separate" if cmd == "reference" => mixed = true,
+                "--voice-lyrics" => voice_lyrics = Some(next()?),
+                "--stem-model" => stem_model = Some(next()?),
+                "--stem-cache" => stem_cache = Some(next()?),
+                "--voice-auto" | "--voice-audio" | "--voice-mix" => {
+                    if voice_audio.is_some() || r.voice.is_some() || cmd == "reference" {
                         return Err(invalid("Use one voice reference"));
                     }
+                    mixed = arg == "--voice-mix";
+                    let mut path = PathBuf::from(next()?);
+                    if mixed && path.is_dir() {
+                        path = local::recording(&path)?;
+                    }
                     voice_audio = Some((
-                        PathBuf::from(next()?),
-                        if arg == "--voice-auto" {
+                        path,
+                        if arg != "--voice-audio" {
                             None
                         } else {
                             Some(fs::read_to_string(next()?)?)
@@ -436,6 +460,9 @@ mod cli {
                 }
                 "--plan-caption-prompt" => r.plan_caption_prompt = true,
                 "--voice" => {
+                    if voice_audio.is_some() || r.voice.is_some() || cmd == "reference" {
+                        return Err(invalid("Use one voice reference"));
+                    }
                     let path = PathBuf::from(next()?);
                     if path.is_dir()
                         && let Ok(recording) = local::recording(&path)
@@ -643,6 +670,45 @@ mod cli {
                 ReferenceKind::Voice => {
                     voice_audio = Some((path, (!r.lyrics.is_empty()).then(|| r.lyrics.clone())));
                     voice_start = reference_start;
+                }
+            }
+        }
+        if mixed
+            && !matches!(
+                cmd,
+                "reference" | "generate" | "run" | "tokens" | "score" | "plan"
+            )
+        {
+            return Err(invalid(
+                "A mixed voice reference requires a new composition or reference",
+            ));
+        }
+        if !mixed && (voice_lyrics.is_some() || stem_model.is_some() || stem_cache.is_some()) {
+            return Err(invalid(
+                "Use --voice-mix or reference --as voice --separate for stem options",
+            ));
+        }
+        #[cfg(feature = "stems")]
+        let mut separation = stems::VoiceOptions::default();
+        if mixed {
+            #[cfg(not(feature = "stems"))]
+            return Err(invalid("Mixed voice references require the stems feature"));
+            #[cfg(feature = "stems")]
+            {
+                let (_, words) = voice_audio
+                    .as_mut()
+                    .ok_or_else(|| invalid("Use --separate with --as voice"))?;
+                if let Some(file) = voice_lyrics {
+                    if words.is_some() {
+                        return Err(invalid("Supply only one set of reference lyrics"));
+                    }
+                    *words = Some(fs::read_to_string(file)?);
+                }
+                if let Some(name) = stem_model {
+                    separation.variant = name.parse()?;
+                }
+                if let Some(dir) = stem_cache {
+                    separation.cache = dir.into();
                 }
             }
         }
@@ -919,23 +985,15 @@ mod cli {
             )));
         }
         if let Some((path, words)) = voice_audio {
-            r.voice = Some(if let Some(lyrics) = words {
-                let clip = model.reference_at(&path, ReferenceKind::Voice, &lyrics, voice_start)?;
-                Voice {
-                    tokens: clip.tokens,
-                    latent: clip.latent,
-                    lyrics,
-                }
+            #[cfg(feature = "stems")]
+            let voice = if mixed {
+                model.voice_from_mix(&path, words.as_deref(), voice_start, &separation)?
             } else {
-                #[cfg(feature = "covers")]
-                {
-                    model.recognize_voice(&path, voice_start)?
-                }
-                #[cfg(not(feature = "covers"))]
-                return Err(invalid(
-                    "Automatic voice references require the covers feature",
-                ));
-            });
+                model.voice_from_audio(&path, words.as_deref(), voice_start)?
+            };
+            #[cfg(not(feature = "stems"))]
+            let voice = model.voice_from_audio(&path, words.as_deref(), voice_start)?;
+            r.voice = Some(voice);
         }
         if let Some(path) = cover {
             #[cfg(feature = "covers")]

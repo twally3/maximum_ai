@@ -1,0 +1,15 @@
+[package]
+name = "htdemucs"
+description = "Local four- and six-stem audio separation with HTDemucs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["metal"]
+metal = ["native/metal"]
+
+[dependencies]
+native.workspace = true
+checkpoints.workspace = true

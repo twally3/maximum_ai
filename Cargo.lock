@@ -7,6 +7,7 @@ name = "ace_music"
 version = "0.1.0"
 dependencies = [
  "checkpoints",
+ "htdemucs",
  "native",
  "parakeet",
  "sheetsage2",
@@ -16,6 +17,14 @@ dependencies = [
 name = "checkpoints"
 version = "0.1.0"
 dependencies = [
+ "native",
+]
+
+[[package]]
+name = "htdemucs"
+version = "0.1.0"
+dependencies = [
+ "checkpoints",
  "native",
 ]
 

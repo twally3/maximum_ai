@@ -1054,3 +1054,55 @@ impl Model {
         self.encode(&x, caption, lyrics)
     }
 }
+
+impl Model {
+    /// Prepare an isolated voice with supplied passage lyrics, or use Parakeet.
+    pub fn voice_from_audio(
+        &mut self,
+        path: &std::path::Path,
+        words: Option<&str>,
+        start: Option<f64>,
+    ) -> Result<Voice> {
+        if let Some(lyrics) = words {
+            let clip = self.reference_at(path, ReferenceKind::Voice, lyrics, start)?;
+            return Ok(Voice {
+                tokens: clip.tokens,
+                latent: clip.latent,
+                lyrics: lyrics.to_owned(),
+            });
+        }
+        #[cfg(feature = "covers")]
+        {
+            self.recognize_voice(path, start)
+        }
+        #[cfg(not(feature = "covers"))]
+        Err(invalid(
+            "Automatic voice references require the covers feature",
+        ))
+    }
+
+    /// Extract vocals before selecting a passage. Supplied words describe only
+    /// the selected passage. Start is in seconds relative to the original mix.
+    #[cfg(feature = "stems")]
+    pub fn voice_from_mix(
+        &mut self,
+        path: &std::path::Path,
+        words: Option<&str>,
+        start: Option<f64>,
+        options: &stems::VoiceOptions,
+    ) -> Result<Voice> {
+        if words.is_none() && !cfg!(feature = "covers") {
+            return Err(invalid("Supply voice lyrics or enable the covers feature"));
+        }
+        if words.is_some_and(|s| s.trim().is_empty()) {
+            return Err(invalid("Voice lyrics are empty"));
+        }
+        let config = stems::Config {
+            variant: options.variant,
+            local_files_only: self.config.local_files_only,
+            backend: Backend::Metal,
+        };
+        let path = stems::cache::vocals(path, &options.cache, config, &self.g.progress)?;
+        self.voice_from_audio(&path, words, start)
+    }
+}

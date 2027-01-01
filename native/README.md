@@ -13,7 +13,7 @@ Shared macOS operations for the [maximum_ai workspace](../README.md). This libra
 | [icu](src/icu.rs) | NFC normalization and regular expression matching for YuE2, Qwen3-TTS, Qwen Image and MiniMax H3 |
 | [json](src/json.rs) | Parsing, validation and serialization of JSON data |
 
-`audio::read_mono` and `audio::read_stereo` use Core Audio for rate conversion. ACE Music opts into `audio::read_stereo_polyphase` for source-rate decoding followed by [SciPy-compatible stereo resampling](src/audio/polyphase.rs). The filter runs only when the rates differ.
+`audio::read_mono` and `audio::read_stereo` use Core Audio for rate conversion. ACE Music opts into `audio::read_stereo_polyphase` for source-rate decoding followed by [SciPy-compatible stereo resampling](src/audio/polyphase.rs). The filter runs only when the rates differ. HTDemucs uses the same filter. Use `audio::resample_stereo_polyphase` on stereo tensors and `audio::write_float_wav` for stereo float WAV files without gain or clipping.
 
 Use [checkpoints](../checkpoints/README.md) to resolve and verify a snapshot before you call `Weights::open`. The loader maps the files in the verified directory. A weight view keeps its mapping alive.
 

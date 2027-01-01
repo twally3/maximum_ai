@@ -21,6 +21,15 @@ from mcnameface, each with Apache 2.0 and ACE Music license files. The
 includes a language model adapter and projector under the ACE Music agreement.
 The resolver verifies the license and notice files with the weights.
 
+## HTDemucs
+
+The [standalone crate](htdemucs/README.md) follows the [audio.cpp Demucs implementation](https://github.com/0xShug0/audio.cpp/tree/b677fc9b75177cc4cafb23a0912c0668f74039ee/src/models/demucs)
+under the [Apache License 2.0](LICENSE). Copyright 2026 ShugoAI LLC.
+The [Meta Demucs project](https://github.com/facebookresearch/demucs) uses the
+[MIT license](licenses/Demucs-MIT.txt). The optional four- and six-stem
+[GGUF conversions](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/6cfb9fb92f11caa4c99665eff95f9ed44daad818)
+are downloaded separately. The ACE catalog identifies both as MIT.
+
 ## YuE2
 
 The [YuE2](yue2/README.md) [Rust VAE](yue2/src/vae.rs) and
