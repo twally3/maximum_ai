@@ -13,12 +13,21 @@ const HELP: &str = r#"Breeze TTS 2
   breeze_tts [generate|codes] [MODEL] --text TEXT [--output PATH]
   breeze_tts continue [MODEL] --ref-audio FILE --ref-text TRANSCRIPT --text NEW_WORDS
                       [--drop-last-frame] [--omit-reference] [--output PATH]
-  breeze_tts dialogue [MODEL] --script FILE.json [--output PATH]
+  breeze_tts dialogue [MODEL] --script FILE.json [--output PATH] [--save-session FILE.json]
+                      [--import-wav FILE --turn-ends 40,100,130]
+  breeze_tts regenerate [MODEL] --session FILE.json --turn N [--line-only]
+                        [--text TEXT] [--instruction TEXT] [--cfg-scale N] [--seed N]
+                        [--performance NAME] [--negative-performance NAME]
+                        [--output PATH] [--save-session FILE.json]
   breeze_tts serve [MODEL] [--host 127.0.0.1] [--port 7860]
 
 MODEL defaults to BreezeBlue/Breeze-TTS-2. Also accepts --model PATH under models/.
   --local-files-only   --revision PINNED_COMMIT   --backend auto|cpu|metal
   --instruction TEXT   --speaker S0   --ref-audio FILE --ref-text TRANSCRIPT
+  Repeat --ref-audio with --ref-text or --ref-text-file PATH for generate or codes.
+  --performance-audio FILE --performance-text TEXT (or --performance-text-file PATH)
+  --negative-performance-audio FILE --negative-performance-text TEXT
+                                    (or --negative-performance-text-file PATH)
   --seed 42   --cfg-scale 1   --max-new-tokens 1500   --repetition-penalty 1.1
   --temperature 0.9   --top-k 50   --top-p 1   --greedy
   --cfg-scale-ref N --cfg-scale-ins N   (dual guidance)
@@ -28,10 +37,55 @@ Fast switches prewarm native inference stages. Generate writes streaming PCM16 W
 Continue includes the reference by default. --drop-last-frame removes its last
 80 ms codec frame before generation. --omit-reference saves only the new speech.
 Dialogue uses a speakers map (S0..S9, ref_audio and ref_text or ref_text_file)
-and a turns array (speaker, text, optional instruction and cfg_scale).
+or an ordered references array per speaker. Named performances can be selected
+per turn with performance and negative_performance alongside instruction and cfg_scale.
+Guides use one spare speaker ID. Contrasting guide lengths must match after encoding.
+Turn numbers start at 1. Import uses cumulative 80 ms frame ends. Regenerate
+inherits omitted settings. Use an empty performance name to clear it.
+Keep the session JSON with its full WAV. --line-only outputs the replacement alone.
 Paths in JSON are relative to the script. The frame budget covers the whole script.
 BreezeBlue licenses the checkpoint and self-hosted outputs for research and non-commercial use."#;
 
+#[derive(Default)]
+struct Clips {
+    audio: Vec<PathBuf>,
+    text: Vec<String>,
+}
+impl Clips {
+    fn push(&mut self, key: &str, value: String) -> Result<()> {
+        if key.ends_with("-audio") {
+            self.audio.push(value.into());
+        } else if key.ends_with("-text-file") {
+            self.text.push(
+                std::fs::read_to_string(&value)
+                    .map_err(|e| invalid(format!("transcript {value}: {e}")))?,
+            );
+        } else {
+            self.text.push(value);
+        }
+        Ok(())
+    }
+    fn check(&self, name: &str) -> Result<()> {
+        if self.audio.len() != self.text.len() || self.text.iter().any(|t| t.trim().is_empty()) {
+            return Err(invalid(format!(
+                "provide one --{name}-text or --{name}-text-file per --{name}-audio"
+            )));
+        }
+        for file in &self.audio {
+            if !file.is_file() {
+                return Err(invalid(format!("missing {name} audio {}", file.display())));
+            }
+        }
+        Ok(())
+    }
+    fn prepare(self, model: &Breeze) -> Result<Vec<Reference>> {
+        self.audio
+            .into_iter()
+            .zip(self.text)
+            .map(|(audio, transcript)| VoiceFile { audio, transcript }.prepare(model))
+            .collect()
+    }
+}
 #[derive(Default)]
 struct Cli {
     command: String,
@@ -42,14 +96,80 @@ struct Cli {
     text: String,
     speaker: String,
     instruction: String,
-    audio: Option<PathBuf>,
-    transcript: String,
+    refs: Clips,
+    positive: Clips,
+    negative: Clips,
+    save_session: Option<PathBuf>,
+    session: Option<PathBuf>,
+    import_wav: Option<PathBuf>,
+    ends: Option<Vec<usize>>,
+    edit: Option<TurnEdit>,
+    line_only: bool,
     output: Option<PathBuf>,
     script: Option<PathBuf>,
     host: String,
     port: u16,
 }
 impl Cli {
+    // Derive a distinct WAV for each saved session, including when an edit
+    // also requests a standalone line. Never invalidate the source session.
+    fn dialogue_output(&self, previous: Option<&DialogueSession>) -> Result<PathBuf> {
+        let out = if let Some(path) = &self.output {
+            path.clone()
+        } else if let Some(path) = self.save_session.as_ref().or(self.session.as_ref()) {
+            path.with_extension(if self.line_only {
+                "line.wav"
+            } else if self.save_session.is_some() {
+                "wav"
+            } else {
+                "edited.wav"
+            })
+        } else {
+            "outputs/breeze-dialogue.wav".into()
+        };
+        let mut outputs = vec![out.clone()];
+        if let Some(save) = &self.save_session {
+            outputs.push(save.clone());
+            if self.line_only {
+                outputs.push(save.with_extension("wav"));
+            }
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        for input in [
+            self.session.as_deref(),
+            previous.and_then(DialogueSession::source_wav),
+            self.import_wav.as_deref(),
+            self.script.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.insert(input.canonicalize()?);
+        }
+        for path in outputs {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            let resolved = if path.exists() {
+                path.canonicalize()?
+            } else {
+                parent.canonicalize()?.join(
+                    path.file_name()
+                        .ok_or_else(|| invalid("expected output filename"))?,
+                )
+            };
+            if !paths.insert(resolved) {
+                return Err(invalid(format!(
+                    "choose separate dialogue inputs and outputs: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(out)
+    }
+
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
         let mut cli = Self {
             command: "generate".into(),
@@ -62,6 +182,7 @@ impl Cli {
         let mut reference = None;
         let mut instruction = None;
         let mut first = true;
+        let mut edit = TurnEdit::new(0);
         while let Some(arg) = args.next() {
             let mut value = || {
                 args.next()
@@ -69,7 +190,10 @@ impl Cli {
             };
             let flag = !arg.starts_with("--no-");
             match arg.replace("--no-fast-", "--fast-").as_str() {
-                "download" | "generate" | "serve" | "codes" | "dialogue" | "continue" if first => {
+                "download" | "generate" | "serve" | "codes" | "dialogue" | "continue"
+                | "regenerate"
+                    if first =>
+                {
                     cli.command = arg
                 }
                 "--drop-last-frame" if cli.command == "continue" => {
@@ -79,12 +203,50 @@ impl Cli {
                     cli.continuation.omit_reference = true
                 }
                 "--script" if cli.command == "dialogue" => cli.script = Some(value()?.into()),
-                "--text" | "--speaker" | "--instruction" | "--ref-text" | "--ref-audio"
-                | "--cfg-scale-ref" | "--cfg-scale-ins"
-                    if cli.command == "dialogue" =>
+                "--save-session" if matches!(cli.command.as_str(), "dialogue" | "regenerate") => {
+                    cli.save_session = Some(value()?.into())
+                }
+                "--import-wav" if cli.command == "dialogue" => {
+                    cli.import_wav = Some(value()?.into())
+                }
+                "--turn-ends" if cli.command == "dialogue" => {
+                    cli.ends = Some(
+                        value()?
+                            .split(',')
+                            .map(|s| s.trim().parse())
+                            .collect::<std::result::Result<_, _>>()?,
+                    )
+                }
+                "--session" if cli.command == "regenerate" => cli.session = Some(value()?.into()),
+                "--turn" if cli.command == "regenerate" => edit.turn = value()?.parse()?,
+                "--line-only" if cli.command == "regenerate" => cli.line_only = true,
+                "--performance" if cli.command == "regenerate" => edit.performance = Some(value()?),
+                "--negative-performance" if cli.command == "regenerate" => {
+                    edit.negative_performance = Some(value()?)
+                }
+                "--text" if cli.command == "regenerate" => edit.text = Some(value()?),
+                "--instruction" if cli.command == "regenerate" => edit.instruction = Some(value()?),
+                "--cfg-scale" if cli.command == "regenerate" => {
+                    edit.cfg_scale = Some(value()?.parse()?)
+                }
+                "--seed" if cli.command == "regenerate" => edit.seed = Some(value()?.parse()?),
+                "--max-new-tokens"
+                | "--temperature"
+                | "--top-p"
+                | "--top-k"
+                | "--greedy"
+                | "--repetition-penalty"
+                    if cli.command == "regenerate" =>
+                {
+                    return Err(invalid(format!("{arg} is inherited from the session")));
+                }
+                "--text" | "--speaker" | "--instruction" | "--cfg-scale-ref"
+                | "--cfg-scale-ins"
+                    if matches!(cli.command.as_str(), "dialogue" | "regenerate") =>
                 {
                     return Err(invalid(format!(
-                        "{arg} is not supported by dialogue, set voices and turns in --script"
+                        "{arg} is not supported by {}",
+                        cli.command
                     )));
                 }
                 "--model" => cli.options.model = Some(value()?.into()),
@@ -96,8 +258,23 @@ impl Cli {
                 "--text" => cli.text = value()?,
                 "--instruction" => cli.instruction = value()?,
                 "--speaker" => cli.speaker = value()?,
-                "--ref-audio" => cli.audio = Some(value()?.into()),
-                "--ref-text" => cli.transcript = value()?,
+                "--ref-audio" | "--ref-text" | "--ref-text-file"
+                    if matches!(cli.command.as_str(), "generate" | "codes" | "continue") =>
+                {
+                    cli.refs.push(&arg, value()?)?
+                }
+                "--performance-audio" | "--performance-text" | "--performance-text-file"
+                    if matches!(cli.command.as_str(), "generate" | "codes") =>
+                {
+                    cli.positive.push(&arg, value()?)?
+                }
+                "--negative-performance-audio"
+                | "--negative-performance-text"
+                | "--negative-performance-text-file"
+                    if matches!(cli.command.as_str(), "generate" | "codes") =>
+                {
+                    cli.negative.push(&arg, value()?)?
+                }
                 "--output" => cli.output = Some(value()?.into()),
                 "--cfg-scale" => cli.g.cfg_scale = value()?.parse()?,
                 "--cfg-scale-ref" => reference = Some(value()?.parse()?),
@@ -145,37 +322,50 @@ impl Cli {
             (None, None) => None,
             _ => return Err(invalid("set both dual guidance weights")),
         };
-        if cli.command == "continue" {
-            if cli.audio.is_none() || cli.transcript.trim().is_empty() {
-                return Err(invalid("continue requires --ref-audio and --ref-text"));
+        if cli.command == "regenerate" {
+            if cli.session.is_none() || edit.turn == 0 {
+                return Err(invalid(
+                    "regenerate requires --session and a one-based --turn",
+                ));
             }
-            if cli.g.dual_cfg.is_some() {
-                return Err(invalid("continue does not support dual guidance"));
-            }
+            cli.edit = Some(edit);
+        }
+        if cli.ends.is_some() != cli.import_wav.is_some()
+            || (cli.import_wav.is_some() && cli.save_session.is_none())
+        {
+            return Err(invalid(
+                "use --import-wav, --turn-ends and --save-session together",
+            ));
+        }
+        if cli.command == "continue" && (cli.refs.audio.len() != 1 || cli.g.dual_cfg.is_some()) {
+            return Err(invalid("continue requires one reference and ordinary CFG"));
         }
         if matches!(cli.command.as_str(), "generate" | "codes" | "continue") {
+            cli.refs.check("ref")?;
+            cli.positive.check("performance")?;
+            cli.negative.check("negative-performance")?;
+            let positive = cli.positive.audio.len();
+            let negative = cli.negative.audio.len();
+            if positive > 1
+                || negative > positive
+                || positive > 0
+                    && (cli.refs.audio.is_empty()
+                        || cli.g.dual_cfg.is_some()
+                        || cli.speaker.trim().is_empty())
+            {
+                return Err(invalid(
+                    "use one performance and optionally one negative performance with a labelled target voice and ordinary CFG",
+                ));
+            }
             if cli.g.cfg_scale <= 0. {
                 return Err(invalid("--cfg-scale must be positive"));
             }
-            if cli.audio.is_some() == cli.transcript.trim().is_empty() {
-                return Err(invalid("provide --ref-audio and --ref-text together"));
-            }
-            if let Some(path) = &cli.audio
-                && !path.is_file()
-            {
-                return Err(invalid(format!(
-                    "reference file not found: {}",
-                    path.display()
-                )));
-            }
-            if cli.g.dual_cfg.is_some() && cli.audio.is_none() {
-                return Err(invalid("dual guidance requires a reference"));
-            }
-            let mut r = Request::new(&cli.text);
-            r.instruction = cli.instruction.clone();
-            let mut settings = cli.g.clone();
-            settings.dual_cfg = None;
-            r.validate(&settings)?;
+            cli.g.validate_for(
+                &cli.text,
+                &cli.instruction,
+                !cli.refs.audio.is_empty(),
+                negative == 1,
+            )?;
         }
         Ok(cli)
     }
@@ -251,7 +441,12 @@ fn main() -> Result<()> {
     let script = c.script.as_ref().map(DialogueScript::read).transpose()?;
     if let Some(script) = &script {
         script.validate(&c.g)?;
-        for (speaker, voice) in &script.speakers {
+        for (speaker, voice) in script.references().chain(
+            script
+                .performances
+                .iter()
+                .map(|(name, v)| (name.as_str(), v)),
+        ) {
             if !voice.audio.is_file() {
                 return Err(invalid(format!(
                     "speaker {speaker} reference file not found: {}",
@@ -260,6 +455,10 @@ fn main() -> Result<()> {
             }
         }
     }
+    let previous = c.session.as_ref().map(DialogueSession::load).transpose()?;
+    let dialogue_output = (script.is_some() || previous.is_some())
+        .then(|| c.dialogue_output(previous.as_ref()))
+        .transpose()?;
     let start = Instant::now();
     let model = Breeze::load(&c.options)?;
     eprintln!(
@@ -273,30 +472,66 @@ fn main() -> Result<()> {
     if c.command == "serve" {
         return server::serve(model, &c.host, c.port, c.fast.chunk_frames());
     }
-    if let Some(script) = script {
-        let out = c
-            .output
-            .unwrap_or_else(|| "outputs/breeze-dialogue.wav".into());
+    if let Some(out) = dialogue_output {
         let start = Instant::now();
-        let dialogue = script.prepare(&model)?;
-        let (audio, ends) = model.synthesize_dialogue(&dialogue, &c.g)?;
-        let duration = audio.samples.len() as f64 / RATE as f64;
-        eprintln!(
-            "turn ends {ends:?} frames, {duration:.2} s audio, RTF {:.3}",
-            start.elapsed().as_secs_f64() / duration
-        );
-        if let Some(dir) = out.parent() {
-            std::fs::create_dir_all(dir)?;
+        let session = if let (Some(previous), Some(edit)) = (previous, &c.edit) {
+            model.regenerate_turn(&previous, edit)?
+        } else if let Some(script) = script {
+            let dialogue = script.prepare(&model)?;
+            if let (Some(path), Some(ends)) = (c.import_wav, &c.ends) {
+                model.import_dialogue_session(&dialogue, &c.g, Audio::read(path)?, ends)?
+            } else {
+                model.generate_dialogue_session(&dialogue, &c.g)?
+            }
+        } else {
+            return Err(invalid("missing dialogue or session"));
+        };
+        let duration = session.audio().samples.len() as f64 / RATE as f64;
+        let elapsed = start.elapsed().as_secs_f64();
+        if c.edit.is_none() && c.ends.is_none() {
+            eprintln!(
+                "turn ends {:?} frames, {duration:.2} s audio, RTF {:.3}",
+                session.turn_ends(),
+                elapsed / duration
+            );
+        } else {
+            eprintln!(
+                "turn ends {:?} frames, {duration:.2} s full audio, {elapsed:.2} s elapsed",
+                session.turn_ends()
+            );
         }
-        audio.write_wav(&out)?;
+        if c.line_only {
+            let turn = c
+                .edit
+                .as_ref()
+                .ok_or_else(|| invalid("expected --turn"))?
+                .turn;
+            if let Some(save) = &c.save_session {
+                session.save(save)?;
+            }
+            session.turn_audio(turn)?.write_wav(&out)?;
+        } else if let Some(save) = &c.save_session {
+            session.save_with_wav(save, &out)?;
+        } else {
+            session.audio().write_wav(&out)?;
+        }
+        if let Some(save) = c.save_session {
+            println!("saved session {}", save.display());
+        }
         println!("saved {}", out.display());
         return Ok(());
     }
     let mut r = Request::new(c.text);
     r.speaker = c.speaker;
     r.instruction = c.instruction;
-    if let Some(path) = c.audio {
-        r.reference = Some(model.reference(&Audio::read(path)?, &c.transcript)?);
+    for reference in c.refs.prepare(&model)? {
+        r = r.with_reference(reference);
+    }
+    if let Some(positive) = c.positive.prepare(&model)?.pop() {
+        r.performance = Some(Performance {
+            positive,
+            negative: c.negative.prepare(&model)?.pop(),
+        });
     }
     r.validate(&c.g)?;
     let codes = c.command == "codes";
@@ -403,6 +638,76 @@ mod tests {
             "--text hi --cfg-scale-ref 4",
         ] {
             assert!(parse(args).is_err(), "{args}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    fn parse(s: &str) -> Result<Cli> {
+        Cli::parse(s.split_whitespace().map(str::to_owned))
+    }
+    #[test]
+    fn ordered_pairs_and_performance_files() -> Result<()> {
+        let c = parse(
+            "codes --text hello --ref-audio Cargo.toml --ref-text one --ref-audio README.md --ref-text-file Cargo.toml --performance-audio README.md --performance-text-file README.md --negative-performance-audio Cargo.toml --negative-performance-text other --cfg-scale 2",
+        )?;
+        assert_eq!(c.refs.text[0], "one");
+        assert_eq!(c.refs.text[1], include_str!("../Cargo.toml"));
+        assert_eq!(c.positive.text[0], include_str!("../README.md"));
+        assert_eq!(c.negative.text[0], "other");
+        assert_eq!(c.g.cfg_scale, 2.);
+        Ok(())
+    }
+    #[test]
+    fn regeneration_has_no_implicit_overrides() -> Result<()> {
+        let c = parse(
+            "regenerate --session take.json --turn 2 --line-only --seed 0 --performance fast --save-session new.json",
+        )?;
+        let edit = c.edit.unwrap();
+        assert!(c.line_only);
+        assert_eq!(edit.seed, Some(0));
+        assert_eq!(edit.cfg_scale, None);
+        assert_eq!(edit.text, None);
+        assert_eq!(edit.instruction, None);
+        let c = parse(
+            "dialogue --script s.json --import-wav a.wav --turn-ends 5,12,15 --save-session a.json",
+        )?;
+        assert_eq!(c.ends.unwrap(), [5, 12, 15]);
+        Ok(())
+    }
+    #[test]
+    fn session_paths_are_distinct() -> Result<()> {
+        let c = parse("dialogue --script Cargo.toml --save-session demo.session.json")?;
+        assert_eq!(c.dialogue_output(None)?, Path::new("demo.session.wav"));
+        let c =
+            parse("regenerate --session Cargo.toml --turn 1 --save-session new.json --line-only")?;
+        assert_eq!(c.dialogue_output(None)?, Path::new("new.line.wav"));
+        for cmd in [
+            "regenerate --session Cargo.toml --turn 1 --output ./Cargo.toml",
+            "dialogue --script Cargo.toml --save-session take.json --output ./take.json",
+            "regenerate --session Cargo.toml --turn 1 --line-only --output take.wav --save-session take.json",
+        ] {
+            assert!(parse(cmd)?.dialogue_output(None).is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn invalid_guides_and_session_options() {
+        for s in [
+            "generate --text hi --ref-audio Cargo.toml --ref-text hi --ref-text hello",
+            "generate --text hi --ref-audio Cargo.toml --ref-text hi --negative-performance-audio Cargo.toml --negative-performance-text hi",
+            "generate --text hi --performance-audio Cargo.toml --performance-text hi",
+            "codes --text hi --ref-audio Cargo.toml --ref-text hi --performance-audio Cargo.toml",
+            "continue --text hi --ref-audio Cargo.toml --ref-text hi --ref-audio Cargo.toml --ref-text hi",
+            "dialogue --script s.json --import-wav a.wav",
+            "regenerate --session a.json --turn 0",
+            "regenerate --turn 2",
+            "regenerate --session a.json --turn 1 --temperature 0.1",
+            "generate --text hi --save-session a.json",
+        ] {
+            assert!(parse(s).is_err(), "{s}");
         }
     }
 }

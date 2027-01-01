@@ -314,14 +314,17 @@ fn continuous_dialogue() -> Result<()> {
                 text: "Yes!".into(),
                 instruction: "Speak quickly.".into(),
                 cfg_scale: Some(4.),
+                ..Default::default()
             },
             Turn {
                 speaker: "S0".into(),
                 text: "Let's go.".into(),
                 instruction: "Speak softly.".into(),
                 cfg_scale: Some(1.),
+                ..Default::default()
             },
         ],
+        ..Default::default()
     };
     let mut frames = Vec::new();
     let ends = model.generate_dialogue(&dialogue, &g, |turn, frame| {
@@ -379,5 +382,154 @@ fn continuous_dialogue() -> Result<()> {
         .generate_dialogue(&dialogue, &g, |_, _| panic!("exhausted context"))
         .unwrap_err();
     assert!(error.to_string().contains("2048-position context"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires cached Breeze TTS 2 release"]
+fn performance_and_editing() -> Result<()> {
+    let model = Breeze::load(&Options {
+        backend: std::env::var("BREEZE_BACKEND")
+            .unwrap_or_else(|_| "cpu".into())
+            .parse()?,
+        local_files_only: true,
+        ..Default::default()
+    })?;
+    let mut g = Generation {
+        max_new_tokens: 120,
+        cfg_scale: 2.,
+        ..Default::default()
+    };
+    let example = |s: &str, id| -> Result<Reference> {
+        Ok(Reference {
+            transcript: s.into(),
+            codes: AudioCodes::new(2, 16, vec![id; 32])?,
+        })
+    };
+    let first = example("Hello.", 2)?;
+    let second = example("World.", 3)?;
+    let positive = example("Hi!", 4)?;
+    let negative = example("Hi!", 5)?;
+    let request = Request::new("Yes!")
+        .with_reference(first.clone())
+        .with_reference(second.clone())
+        .with_performance(Performance::new(positive.clone()).with_negative(negative.clone()));
+    let mut invalid_length = request.clone();
+    invalid_length
+        .performance
+        .as_mut()
+        .unwrap()
+        .negative
+        .as_mut()
+        .unwrap()
+        .codes = AudioCodes::new(1, 16, vec![0; 16])?;
+    assert!(
+        model
+            .codes(&[invalid_length], &g)
+            .unwrap_err()
+            .to_string()
+            .contains("equal encoded")
+    );
+    let short = Generation {
+        max_new_tokens: 3,
+        ..g.clone()
+    };
+    let mut reversed = request.clone();
+    reversed.reference = Some(second.clone());
+    reversed.additional_references = vec![first.clone()];
+    let batch = model.codes(
+        &[request.clone(), reversed.clone()],
+        &Generation {
+            backbone: Sampling {
+                do_sample: false,
+                ..short.backbone.clone()
+            },
+            depth: Sampling {
+                do_sample: false,
+                ..short.depth.clone()
+            },
+            ..short.clone()
+        },
+    )?;
+    assert_ne!(batch[0].data, batch[1].data);
+    let mut d = Dialogue {
+        speakers: [("S0".into(), first)].into(),
+        additional_references: [("S0".into(), vec![second])].into(),
+        performances: [("up".into(), positive), ("down".into(), negative)].into(),
+        turns: vec![
+            Turn {
+                speaker: "S0".into(),
+                text: request.text.clone(),
+                performance: Some("up".into()),
+                negative_performance: Some("down".into()),
+                ..Default::default()
+            },
+            Turn {
+                speaker: "S0".into(),
+                text: "Hello.".into(),
+                cfg_scale: Some(1.),
+                ..Default::default()
+            },
+            Turn {
+                speaker: "S0".into(),
+                text: "Bye.".into(),
+                performance: Some("down".into()),
+                instruction: "Match the pace.".into(),
+                ..Default::default()
+            },
+        ],
+    };
+    // Use real generated tokens for dialogue so that the utterances terminate naturally.
+    let voice = model
+        .codes(
+            &[Request::new("Hello.")],
+            &Generation {
+                max_new_tokens: 30,
+                ..Default::default()
+            },
+        )?
+        .remove(0);
+    let mut request = request;
+    request.reference.as_mut().unwrap().codes = voice.clone();
+    d.speakers.get_mut("S0").unwrap().codes = voice;
+    let start = model.codes(&[request], &short)?.remove(0);
+    let take = model.generate_dialogue_session(&d, &g)?;
+    assert!(take.codes().data.starts_with(&start.data));
+    assert_eq!(take.turn_ends().len(), 3);
+    let repeat = model.regenerate_turn(&take, &TurnEdit::new(2))?;
+    assert_eq!(repeat.codes().data, take.codes().data);
+    let edit = TurnEdit::new(2)
+        .with_text("I see.")
+        .with_performance("down")
+        .with_negative_performance("up")
+        .with_cfg_scale(2.)
+        .with_seed(99);
+    let changed = model.regenerate_turn(&take, &edit)?;
+    let a = take.turn_ends()[0] * 1920;
+    let b = take.turn_ends()[1] * 1920;
+    let c = changed.turn_ends()[1] * 1920;
+    assert_eq!(take.audio().samples[..a], changed.audio().samples[..a]);
+    assert_eq!(take.audio().samples[b..], changed.audio().samples[c..]);
+    assert_eq!(
+        changed.turn_audio(2)?.samples,
+        changed.audio().samples[a..c]
+    );
+    assert_ne!(take.turn_audio(2)?.samples, changed.turn_audio(2)?.samples);
+    assert_eq!(
+        model
+            .regenerate_turn(&changed, &TurnEdit::new(2))?
+            .codes()
+            .data,
+        changed.codes().data
+    );
+    let imported = model.import_dialogue_session(&d, &g, take.audio().clone(), take.turn_ends())?;
+    assert_eq!(imported.audio().samples, take.audio().samples);
+    assert!(model.regenerate_turn(&imported, &TurnEdit::new(0)).is_err());
+    g.max_new_tokens = 1;
+    assert!(
+        model
+            .import_dialogue_session(&d, &g, take.audio().clone(), take.turn_ends())
+            .is_err()
+    );
     Ok(())
 }

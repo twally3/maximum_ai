@@ -4,6 +4,7 @@
 mod dialogue;
 mod generate;
 pub mod releases;
+mod session;
 mod text;
 mod tokenizer;
 pub use dialogue::{Dialogue, DialogueScript, Turn, VoiceFile};
@@ -14,6 +15,7 @@ use qwen3_tts::{
     Qwen3TTSTokenizer, Weights,
     transformer::{Config, Transformer},
 };
+pub use session::{DialogueSession, TurnEdit};
 use std::path::PathBuf;
 pub use tokenizer::Tokenizer;
 
@@ -82,7 +84,14 @@ impl Default for Generation {
 }
 
 impl Generation {
-    fn validate_for(&self, text: &str, instruction: &str, has_reference: bool) -> Result<()> {
+    /// Validate text and guidance settings before encoding reference audio.
+    pub fn validate_for(
+        &self,
+        text: &str,
+        instruction: &str,
+        has_reference: bool,
+        contrast: bool,
+    ) -> Result<()> {
         let positive = |v: f32| v.is_finite() && v > 0.;
         if text.trim().is_empty() {
             return Err(invalid("expected non-empty text"));
@@ -95,8 +104,13 @@ impl Generation {
                 "expected nonnegative cfg_scale and 1..=1500 new tokens",
             ));
         }
-        if self.cfg_scale != 1. && instruction.trim().is_empty() {
-            return Err(invalid("guidance requires an instruction"));
+        if contrast && (!has_reference || self.dual_cfg.is_some()) {
+            return Err(invalid("contrast needs a voice reference and ordinary CFG"));
+        }
+        if self.cfg_scale != 1. && instruction.trim().is_empty() && !contrast {
+            return Err(invalid(
+                "guidance requires an instruction or contrasting performances",
+            ));
         }
         if let Some((a, b)) = self.dual_cfg
             && (!a.is_finite()
@@ -159,6 +173,11 @@ pub struct Continuation {
 
 impl Continuation {
     fn prepare(self, r: &Request, g: &Generation) -> Result<(Request, AudioCodes)> {
+        if !r.additional_references.is_empty() || r.performance.is_some() {
+            return Err(invalid(
+                "continuation takes exactly one voice reference and no performance",
+            ));
+        }
         let reference = r
             .reference
             .as_ref()
@@ -195,7 +214,7 @@ impl Continuation {
             text: format!("{left}{space}{right}"),
             speaker: r.speaker.clone(),
             instruction: r.instruction.clone(),
-            reference: None,
+            ..Default::default()
         };
         Ok((full, reference.codes.slice(0, frames)))
     }
@@ -217,27 +236,103 @@ impl Reference {
         Ok(())
     }
 }
+/// A demonstration by a separate speaker, optionally contrasted with another take.
+#[derive(Debug, Clone)]
+pub struct Performance {
+    pub positive: Reference,
+    pub negative: Option<Reference>,
+}
+
+impl Performance {
+    pub fn new(positive: Reference) -> Self {
+        Self {
+            positive,
+            negative: None,
+        }
+    }
+    pub fn with_negative(mut self, negative: Reference) -> Self {
+        self.negative = Some(negative);
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub text: String,
     pub speaker: String,
     pub instruction: String,
     pub reference: Option<Reference>,
+    pub additional_references: Vec<Reference>,
+    pub performance: Option<Performance>,
+}
+impl Default for Request {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            speaker: "S0".into(),
+            instruction: String::new(),
+            reference: None,
+            additional_references: vec![],
+            performance: None,
+        }
+    }
 }
 impl Request {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            speaker: "S0".into(),
-            instruction: String::new(),
-            reference: None,
+            ..Default::default()
         }
     }
+    pub fn with_instruction(mut self, instruction: impl Into<String>) -> Self {
+        self.instruction = instruction.into();
+        self
+    }
+    /// Append a voice example, preserving the order of calls.
+    pub fn with_reference(mut self, reference: Reference) -> Self {
+        if self.reference.is_none() {
+            self.reference = Some(reference);
+        } else {
+            self.additional_references.push(reference);
+        }
+        self
+    }
+    pub fn with_performance(mut self, performance: Performance) -> Self {
+        self.performance = Some(performance);
+        self
+    }
+    pub fn references(&self) -> impl Iterator<Item = &Reference> {
+        self.reference.iter().chain(&self.additional_references)
+    }
     pub fn validate(&self, settings: &Generation) -> Result<()> {
-        if let Some(r) = &self.reference {
+        if self.reference.is_none() && !self.additional_references.is_empty() {
+            return Err(invalid("missing first reference"));
+        }
+        for r in self.references() {
             r.validate()?;
         }
-        settings.validate_for(&self.text, &self.instruction, self.reference.is_some())
+        let mut contrast = false;
+        if let Some(p) = &self.performance {
+            if self.reference.is_none()
+                || self.speaker.trim().is_empty()
+                || settings.dual_cfg.is_some()
+            {
+                return Err(invalid(
+                    "performance needs a labelled target voice reference and ordinary CFG",
+                ));
+            }
+            p.positive.validate()?;
+            if let Some(n) = &p.negative {
+                n.validate()?;
+                contrast = true;
+            }
+        }
+        settings.validate_for(
+            &self.text,
+            &self.instruction,
+            self.reference.is_some(),
+            contrast,
+        )
     }
     fn segment(&self, text: &str, instruct: bool) -> String {
         segment(
@@ -520,6 +615,35 @@ mod tests {
         r.reference.as_mut().unwrap().codes.data[3] = 2050;
         assert!(r.validate(&g).is_err());
     }
+    #[test]
+    fn multiple_examples_and_contrast_validation() -> Result<()> {
+        let example = Reference {
+            transcript: "Hi".into(),
+            codes: AudioCodes::new(1, 16, vec![0; 16])?,
+        };
+        let mut r = Request::new("Hello.").with_performance(Performance::new(example.clone()));
+        let mut g = Generation::default();
+        assert!(r.validate(&g).is_err());
+        r = r
+            .with_reference(example.clone())
+            .with_reference(example.clone());
+        r.validate(&g)?;
+        assert_eq!(r.references().count(), 2);
+        assert!(Continuation::default().prepare(&r, &g).is_err());
+        g.cfg_scale = 2.;
+        assert!(r.validate(&g).is_err());
+        r = r.with_performance(Performance::new(example.clone()).with_negative(example));
+        r.validate(&g)?;
+        g.cfg_scale = 1.;
+        g.dual_cfg = Some((2., 1.));
+        r.instruction = "Quiet".into();
+        assert!(r.validate(&g).is_err());
+        g.dual_cfg = None;
+        r.additional_references[0].codes.data[2] = 2048;
+        assert!(r.validate(&g).is_err());
+        Ok(())
+    }
+
     #[test]
     fn explicit_penalty_is_merged_once() {
         let g = Generation::default().with_penalty_processor(1.1).unwrap();

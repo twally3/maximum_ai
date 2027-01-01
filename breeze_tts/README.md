@@ -70,7 +70,7 @@ Generation stops on the backbone EOS token or a length limit.
 - Default sampling uses seed 42, temperature 0.9, top-k 50, top-p 1 and a
   repetition penalty of 1.1 on generated first-codebook IDs. Use `--greedy`
   for deterministic comparisons. The Rust random stream differs from PyTorch.
-- `--cfg-scale` defaults to 1. Other positive scales require an instruction.
+- `--cfg-scale` defaults to 1. Other positive scales require an instruction or contrasting performances.
   For independent reference and instruction guidance, use both
   `--cfg-scale-ref` and `--cfg-scale-ins` with a directed voice and leave
   `--cfg-scale` at 1.
@@ -80,6 +80,83 @@ Generation stops on the backbone EOS token or a length limit.
   from two frames to one per chunk. `--fast-all` and `--no-fast-all`
   override individual choices. The Mac runtime has no CUDA graph capture or
   compiled CUDA shape buckets. See [timings and scope](../BASELINE.md#breeze-tts-2).
+
+## Multiple references and performance transfer
+
+Use one or more examples of the target voice with `generate` or `codes`.
+Pair each `--ref-audio` with a transcript using `--ref-text` or
+`--ref-text-file`. The first audio file matches the first transcript, and
+so on. The model sees each transcript, its audio and an end marker in order
+under the same speaker ID. More examples consume more of the 2,048 positions.
+They can change phrasing and do not guarantee a closer match.
+
+An optional performance supplies the delivery in a separate voice. This
+experimental technique uses the same model and codec. The guide can say
+different words. Give its actual transcript. Only the target line is decoded.
+Use voices and recordings you have permission to use.
+
+### Make the examples
+
+Start with the two synthetic voices from [Multi-speaker dialogue](#multi-speaker-dialogue).
+Create a second voice clip and two readings of the same sentence.
+
+```sh
+b=target/release/breeze_tts
+d=outputs/breeze-dialogue
+deep='I have spent three hundred years studying the ancient arts of magic.'
+high='I left my favorite yellow umbrella by the front door this morning.'
+second='The castle has been empty for years.'
+guide='The ice cream truck is outside.'
+
+"$b" generate --ref-audio "$d/deep.wav" --ref-text "$deep" \
+  --text "$second" --output "$d/second.wav"
+"$b" generate --speaker S1 --ref-audio "$d/high.wav" --ref-text "$high" \
+  --text "$guide" --cfg-scale 4 --seed 42 --output "$d/calm.wav" \
+  --instruction 'Speak in a calm, matter-of-fact tone, as if reading a routine notice.'
+"$b" generate --speaker S1 --ref-audio "$d/high.wav" --ref-text "$high" \
+  --text "$guide" --cfg-scale 4 --seed 42 --output "$d/excited.wav" \
+  --instruction 'You are bursting with excitement! Shout with pure joy and delight, your pitch jumping up with excitement.'
+```
+
+### Direct a single line
+
+In the same shell, try two identity clips and one performance.
+
+```sh
+"$b" generate --ref-audio "$d/deep.wav" --ref-text "$deep" \
+  --ref-audio "$d/second.wav" --ref-text "$second" \
+  --performance-audio "$d/excited.wav" --performance-text "$guide" \
+  --instruction "Match the previous speaker's emotion, energy and intonation closely, while keeping your own voice." \
+  --cfg-scale 2.5 --text 'The parcel is on the doorstep.' --output outputs/match.wav
+```
+
+Omit the performance flags for ordinary cloning. To try the demonstration
+alone, keep the guide and omit both the instruction and CFG flags. For more
+contrast, supply a second demonstration to steer away from.
+
+```sh
+"$b" generate --ref-audio "$d/deep.wav" --ref-text "$deep" \
+  --performance-audio "$d/excited.wav" --performance-text "$guide" \
+  --negative-performance-audio "$d/calm.wav" --negative-performance-text "$guide" \
+  --cfg-scale 2 --text "$guide" --seed 7 --output outputs/contrast.wav
+```
+
+- Both guides accept `--performance-text-file` or `--negative-performance-text-file`
+  in place of the corresponding inline transcript.
+- Performance guidance requires a labelled target reference and ordinary CFG.
+  At scale 1 only the positive example steers sampling. With a single guide
+  and an instruction, both branches see the guide. The negative branch omits
+  the instruction. With contrasting guides, the negative branch sees the
+  negative performance instead. At scale 2 the sampler uses twice the
+  positive logits minus the negative logits. Higher values can distort speech
+  or change the perceived voice.
+- For contrast, both demonstrations must occupy the same number of positions
+  after text and audio encoding. Try identical transcripts and equal-length
+  recordings. The sample guide pair produced 37 frames each on Metal.
+  If durations differ on your backend, use a single guide or adjust the
+  recordings at silent boundaries. The CLI never silently trims a guide.
+- `continue` accepts one identity clip and either form of transcript.
+  It cannot take extra references or performance guides.
 
 ## Continue a recording
 
@@ -155,7 +232,7 @@ target/release/breeze_tts dialogue --script breeze_tts/examples/dialogue.json \
 ```
 
 For your own script, put the following JSON next to the reference files.
-Paths are relative to the JSON file. Each speaker needs one audio file and
+Paths are relative to the JSON file. Each reference needs one audio file and
 the matching transcript, supplied as either `ref_text` or `ref_text_file`.
 
 ```json
@@ -178,8 +255,8 @@ the matching transcript, supplied as either `ref_text` or `ref_text_file`.
   Two voices have been tested. Voice identity and delivery can drift.
 - Each turn has its own optional instruction. The positive `cfg_scale` defaults
   to `--cfg-scale` (1). A scale of 1 uses the directed prompt directly. Other
-  scales require an instruction and guide both decoders against a second
-  context with the same references and speech but no instructions. The two
+  scales require an instruction or contrast and guide both decoders against a second
+  context with the same target voices and speech but no instructions. The two
   dual guidance flags apply only to single-speaker synthesis.
 - At each natural end of speech, the library feeds an audio separator and
   the next speaker's text. It keeps the backbone caches, repetition history
@@ -189,6 +266,81 @@ the matching transcript, supplied as either `ref_text` or `ref_text_file`.
   context per branch, including references, text, separators and speech.
   If a turn cannot finish, the command fails before writing the WAV. Shorten
   the references or script, or increase the frame budget up to 1,500.
+
+### Guides in a dialogue
+
+The [performance script](examples/performance.json) uses the five files from
+[the examples](#make-the-examples). Run it from the workspace root.
+
+```sh
+target/release/breeze_tts dialogue --script breeze_tts/examples/performance.json \
+  --output outputs/show.wav --save-session outputs/show.session.json
+```
+
+A speaker can keep its original single reference or supply an ordered
+`references` array of objects with the same fields. Define reusable demonstrations
+in the top-level `performances` map. A turn can select `performance` and
+optionally `negative_performance` by name. Both can be combined with a turn's
+instruction and CFG override. Use a scale above 1 to apply contrast.
+
+Guided dialogue reserves the first unused speaker ID for demonstrations,
+leaving up to nine speaking roles. Without guides all ten remain available.
+Each selected example enters the context immediately before that turn.
+The demonstration itself contributes no output frames. Its context and
+the generated delivery can influence later turns. Keep guides short.
+Unused named guides are encoded for future edits and take no prompt space.
+
+### Edit one turn
+
+Save a session during generation to retain the prepared voices, guides, script,
+sampling settings, seeds, turn boundaries and codec tokens. Keep the JSON
+and the full WAV together. The JSON records the WAV path relative to its
+directory when possible, otherwise as an absolute path. Loading checks
+the model revision and SHA-256 digests of the metadata and WAV.
+Without an explicit WAV output, `--save-session take.json` writes `take.wav`.
+For an edit without a new session, the default is `take.edited.wav`.
+A standalone line defaults to `take.line.wav`.
+
+```sh
+target/release/breeze_tts regenerate --session outputs/show.session.json \
+  --turn 2 --text 'My parcel has finally arrived!' --seed 91 \
+  --output outputs/revised.wav --save-session outputs/revised.session.json
+
+target/release/breeze_tts regenerate --session outputs/revised.session.json \
+  --turn 4 --performance calm --negative-performance excited --cfg-scale 2 \
+  --line-only --output outputs/alternate-line.wav
+```
+
+- Turn numbers start at 1. Omitted fields inherit the selected turn's values.
+  Change just `--seed` to try another take with sampling enabled.
+  Use `--instruction ''` to clear direction, `--negative-performance ''` to
+  remove contrast, or `--performance ''` to clear both guides. Set
+  `--cfg-scale 1` when removing the last guidance source.
+- The editor replays earlier tokens into the model and samples just the selected
+  turn. It decodes with left context, then splices the replacement into the
+  original PCM. Later turns move by the duration difference. No time stretching,
+  fades or model lookahead are applied. Listen at the joins.
+- By default the command writes the whole take. With `--line-only` it writes
+  only the replacement. Adding `--save-session` still saves a full editable
+  take with a sibling WAV using the session filename with its final extension
+  replaced by `.wav`. Use fresh output paths for each version.
+- The updated recording, including the untouched suffix, must fit the
+  original frame budget and both prompt contexts. A failure to reach EOS
+  within that budget returns an error before rendering the edit.
+
+To import an existing Breeze WAV, give the original script and generation
+settings, plus the cumulative exclusive turn ends reported by `dialogue`.
+For a three-turn recording ending at frames 40, 100 and 130, run
+
+```sh
+target/release/breeze_tts dialogue --script three-turns.json --seed 42 \
+  --import-wav original.wav --turn-ends 40,100,130 \
+  --output outputs/imported.wav --save-session outputs/imported.session.json
+```
+
+Use a mono 24 kHz PCM16 WAV with exactly 1,920 samples per frame. The final
+end must match its length. Import re-encodes the audio and can produce different
+conditioning tokens. Saving a session at generation time avoids that loss.
 
 ## HTTP API
 
@@ -273,6 +425,60 @@ and a `Vec<Turn>`. Use `generate_dialogue` for a callback receiving the
 zero-based turn index and each codec frame. Returning an error cancels
 generation. Both methods report exclusive end offsets in frames.
 
+### Reuse encoded clips and edit a session
+
+```rust
+use breeze_tts::{
+    Audio, Breeze, DialogueScript, DialogueSession, Generation, Performance,
+    Reference, Request, Result, TurnEdit,
+};
+
+fn perform(model: &Breeze, first: Reference, second: Reference,
+           excited: Reference, calm: Reference) -> Result<Audio> {
+    let voice = Request::new("The parcel is on the doorstep.")
+        .with_reference(first)
+        .with_reference(second);
+    let directed = voice.clone()
+        .with_performance(Performance::new(excited.clone()))
+        .with_instruction("Match the previous speaker's delivery.");
+    let settings = Generation { cfg_scale: 2.5, ..Default::default() };
+    model.synthesize(&directed, &settings)?.write_wav("outputs/directed.wav")?;
+
+    let contrast = voice.with_performance(Performance::new(excited).with_negative(calm));
+    model.synthesize(&contrast, &Generation { cfg_scale: 2., ..settings })
+}
+
+fn edit(model: &Breeze) -> Result<()> {
+    let script = DialogueScript::read("breeze_tts/examples/performance.json")?;
+    let dialogue = script.prepare(model)?;
+    let session = model.generate_dialogue_session(&dialogue, &Generation::default())?;
+    session.save_with_wav("outputs/show.session.json", "outputs/show.wav")?;
+
+    let saved = DialogueSession::load("outputs/show.session.json")?;
+    let edit = TurnEdit::new(2)
+        .with_text("My parcel has finally arrived!")
+        .with_performance("excited")
+        .with_instruction("Match the excitement.")
+        .with_cfg_scale(2.5)
+        .with_seed(91);
+    let edited = model.regenerate_turn(&saved, &edit)?;
+    edited.turn_audio(2)?.write_wav("outputs/line.wav")?;
+    edited.save("outputs/revised.session.json")
+}
+```
+
+`save` writes a JSON file and its sibling WAV. `save_with_wav` lets you choose
+both names. Use `audio()`, `codes()`, `turn_ends()`, `turn_seed(n)`,
+`generation()` and `dialogue()` to inspect a session.
+`model.import_dialogue_session(&dialogue, &settings, audio, &ends)` imports
+a recording with known boundaries.
+
+`Request::new` and assignment to `request.reference` still work. When using
+explicit Rust struct literals for `Request`, `Turn` or `Dialogue`, add
+`..Default::default()` for the new optional fields. For programmatic dialogue,
+put the first clip for each ID in `speakers`, any further clips for that ID in
+`additional_references`, and named guide clips in `performances`.
+
 ## Tests
 
 ```sh
@@ -285,6 +491,7 @@ BREEZE_BACKEND=metal cargo test --release --offline --locked -p breeze_tts \
 Only the last command needs the cached release. Set `BREEZE_BACKEND=cpu`
 for Accelerate. The [inference tests](tests/inference.rs) compare reference
 tokens, streamed and full waveforms, continuation endings, mixed-length batches, partial chunks,
-dialogue boundaries and guidance changes, cancellation and repeatability.
+dialogue boundaries, performance guidance, turn replay, untouched PCM,
+cancellation and repeatability.
 See [third-party notices](../THIRD_PARTY_NOTICES.md#breeze-tts-2)
 for attribution and model terms.

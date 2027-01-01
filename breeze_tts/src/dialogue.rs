@@ -10,12 +10,16 @@ pub struct Turn {
     pub instruction: String,
     /// Overrides Generation::cfg_scale for this turn only.
     pub cfg_scale: Option<f32>,
+    pub performance: Option<String>,
+    pub negative_performance: Option<String>,
 }
 
 /// Speakers are prefixed once in speaker ID order, regardless of JSON key order.
 #[derive(Debug, Clone)]
 pub struct Dialogue<R = Reference> {
     pub speakers: BTreeMap<String, R>,
+    pub additional_references: BTreeMap<String, Vec<R>>,
+    pub performances: BTreeMap<String, R>,
     pub turns: Vec<Turn>,
 }
 
@@ -37,50 +41,131 @@ fn fields(value: &json::Value, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
+impl<R> Default for Dialogue<R> {
+    fn default() -> Self {
+        Self {
+            speakers: BTreeMap::new(),
+            additional_references: BTreeMap::new(),
+            performances: BTreeMap::new(),
+            turns: vec![],
+        }
+    }
+}
+
+impl VoiceFile {
+    fn parse(voice: &json::Value, base: &Path) -> Result<Self> {
+        fields(voice, &["ref_audio", "ref_text", "ref_text_file"])?;
+        let audio = voice.get("ref_audio")?.string()?;
+        let transcript = match (voice.optional("ref_text"), voice.optional("ref_text_file")) {
+            (Some(text), None) => text.string()?.to_owned(),
+            (None, Some(file)) => {
+                let path = base.join(file.string()?);
+                std::fs::read_to_string(&path)
+                    .map_err(|e| invalid(format!("transcript {}: {e}", path.display())))?
+            }
+            _ => return Err(invalid("expected exactly one of ref_text or ref_text_file")),
+        };
+        if audio.trim().is_empty() || transcript.trim().is_empty() {
+            return Err(invalid("expected audio and a transcript"));
+        }
+        Ok(Self {
+            audio: base.join(audio),
+            transcript,
+        })
+    }
+
+    pub fn prepare(&self, model: &Breeze) -> Result<Reference> {
+        Audio::read(&self.audio)
+            .and_then(|a| model.reference(&a, &self.transcript))
+            .map_err(|e| invalid(format!("audio {}: {e}", self.audio.display())))
+    }
+}
+
 impl DialogueScript {
     /// Read JSON and resolve audio and transcript paths relative to the script.
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         Self::parse(&json::read(path)?, path.parent().unwrap_or(Path::new(".")))
     }
-
     fn parse(root: &json::Value, base: &Path) -> Result<Self> {
-        fields(root, &["speakers", "turns"])?;
-        let mut speakers = BTreeMap::new();
-        for (id, voice) in root.get("speakers")?.object()? {
-            fields(voice, &["ref_audio", "ref_text", "ref_text_file"])?;
-            let audio = voice.get("ref_audio")?.string()?;
-            let transcript = match (voice.optional("ref_text"), voice.optional("ref_text_file")) {
-                (Some(text), None) => text.string()?.to_owned(),
-                (None, Some(file)) => {
-                    let path = base.join(file.string()?);
-                    std::fs::read_to_string(&path).map_err(|e| {
-                        invalid(format!("speaker {id} transcript {}: {e}", path.display()))
-                    })?
-                }
-                _ => {
-                    return Err(invalid(format!(
-                        "speaker {id} needs exactly one of ref_text or ref_text_file"
-                    )));
-                }
-            };
-            if audio.trim().is_empty() || transcript.trim().is_empty() {
-                return Err(invalid(format!(
-                    "speaker {id} needs audio and a transcript"
-                )));
-            }
-            speakers.insert(
-                id.clone(),
-                VoiceFile {
-                    audio: base.join(audio),
-                    transcript,
-                },
+        Self::parse_with(root, |v| VoiceFile::parse(v, base))
+    }
+    /// Encode each voice and named guide once, including guides saved for later edits.
+    pub fn prepare(self, model: &Breeze) -> Result<Dialogue> {
+        let mut d = Dialogue {
+            turns: self.turns,
+            ..Default::default()
+        };
+        for (id, voice) in self.speakers {
+            d.speakers.insert(id, voice.prepare(model)?);
+        }
+        for (id, clips) in self.additional_references {
+            d.additional_references.insert(
+                id,
+                clips
+                    .iter()
+                    .map(|v| v.prepare(model))
+                    .collect::<Result<_>>()?,
             );
         }
-        let mut turns = Vec::new();
+        for (name, voice) in self.performances {
+            d.performances.insert(name, voice.prepare(model)?);
+        }
+        Ok(d)
+    }
+}
+
+impl<R> Dialogue<R> {
+    // Scripts contain file paths. Saved sessions use the same schema with encoded references.
+    pub(crate) fn parse_with(
+        root: &json::Value,
+        read: impl Fn(&json::Value) -> Result<R>,
+    ) -> Result<Self> {
+        fields(root, &["speakers", "turns", "performances"])?;
+        let mut d = Self::default();
+        for (id, voice) in root.get("speakers")?.object()? {
+            let clips = if let Some(list) = voice.optional("references") {
+                fields(voice, &["references"])?;
+                list.array()?
+            } else {
+                std::slice::from_ref(voice)
+            };
+            let (first, rest) = clips
+                .split_first()
+                .ok_or_else(|| invalid(format!("speaker {id} has no references")))?;
+            let parse = |v| read(v).map_err(|e| invalid(format!("speaker {id}: {e}")));
+            d.speakers.insert(id.clone(), parse(first)?);
+            if !rest.is_empty() {
+                d.additional_references
+                    .insert(id.clone(), rest.iter().map(parse).collect::<Result<_>>()?);
+            }
+        }
+        if let Some(guides) = root.optional("performances") {
+            for (name, voice) in guides.object()? {
+                d.performances.insert(
+                    name.clone(),
+                    read(voice).map_err(|e| invalid(format!("performance {name}: {e}")))?,
+                );
+            }
+        }
         for item in root.get("turns")?.array()? {
-            fields(item, &["speaker", "text", "instruction", "cfg_scale"])?;
-            turns.push(Turn {
+            fields(
+                item,
+                &[
+                    "speaker",
+                    "text",
+                    "instruction",
+                    "cfg_scale",
+                    "performance",
+                    "negative_performance",
+                ],
+            )?;
+            let name = |key| {
+                item.optional(key)
+                    .map(|v| v.string().map(String::from))
+                    .transpose()
+            };
+            d.turns.push(Turn {
                 speaker: item.get("speaker")?.string()?.into(),
                 text: item.get("text")?.string()?.into(),
                 instruction: item.text_or("instruction", "")?.into(),
@@ -88,30 +173,25 @@ impl DialogueScript {
                     .optional("cfg_scale")
                     .map(|v| v.f64().map(|x| x as f32))
                     .transpose()?,
+                performance: name("performance")?,
+                negative_performance: name("negative_performance")?,
             });
         }
-        Ok(Self { speakers, turns })
+        Ok(d)
     }
 
-    /// Encode each voice once. The resulting dialogue can be reused with new turns.
-    pub fn prepare(self, model: &Breeze) -> Result<Dialogue> {
-        let mut speakers = BTreeMap::new();
-        for (id, voice) in self.speakers {
-            let reference = Audio::read(&voice.audio)
-                .and_then(|audio| model.reference(&audio, &voice.transcript))
-                .map_err(|e| {
-                    invalid(format!("speaker {id} audio {}: {e}", voice.audio.display()))
-                })?;
-            speakers.insert(id, reference);
-        }
-        Ok(Dialogue {
-            speakers,
-            turns: self.turns,
+    pub fn references(&self) -> impl Iterator<Item = (&str, &R)> {
+        self.speakers.iter().flat_map(|(id, first)| {
+            std::iter::once(first)
+                .chain(self.additional_references.get(id).into_iter().flatten())
+                .map(move |r| (id.as_str(), r))
         })
     }
-}
-
-impl<R> Dialogue<R> {
+    pub(crate) fn guide_speaker(&self) -> Option<String> {
+        (0..10)
+            .map(|i| format!("S{i}"))
+            .find(|id| !self.speakers.contains_key(id))
+    }
     /// Check speaker routing, turn settings and sampling before inference.
     pub fn validate(&self, g: &Generation) -> Result<()> {
         if self.speakers.is_empty()
@@ -122,13 +202,23 @@ impl<R> Dialogue<R> {
         {
             return Err(invalid("expected dialogue speakers named S0 through S9"));
         }
+        if self
+            .additional_references
+            .keys()
+            .any(|k| !self.speakers.contains_key(k))
+        {
+            return Err(invalid("additional references for unknown speaker"));
+        }
+        if self.performances.keys().any(|k| k.trim().is_empty()) {
+            return Err(invalid("empty performance name"));
+        }
         if self.turns.is_empty() || self.turns.len() > g.max_new_tokens {
             return Err(invalid(
                 "dialogue needs at least one turn and one available frame per turn",
             ));
         }
         if g.dual_cfg.is_some() {
-            return Err(invalid("dialogue supports instruction CFG only"));
+            return Err(invalid("dialogue does not support dual guidance"));
         }
         if !g.cfg_scale.is_finite() || g.cfg_scale <= 0. {
             return Err(invalid("expected positive dialogue cfg_scale"));
@@ -142,6 +232,23 @@ impl<R> Dialogue<R> {
                     turn.speaker
                 )));
             }
+            if turn.negative_performance.is_some() && turn.performance.is_none() {
+                return Err(invalid(format!(
+                    "turn {}: negative_performance requires performance",
+                    i + 1
+                )));
+            }
+            if turn.performance.is_some() && self.guide_speaker().is_none() {
+                return Err(invalid("a performance requires one unused speaker ID"));
+            }
+            for name in turn.performance.iter().chain(&turn.negative_performance) {
+                if !self.performances.contains_key(name) {
+                    return Err(invalid(format!(
+                        "turn {}: unknown performance {name:?}",
+                        i + 1
+                    )));
+                }
+            }
             settings.cfg_scale = turn.cfg_scale.unwrap_or(g.cfg_scale);
             if settings.cfg_scale == 0. {
                 return Err(invalid(format!(
@@ -150,7 +257,12 @@ impl<R> Dialogue<R> {
                 )));
             }
             settings
-                .validate_for(&turn.text, &turn.instruction, true)
+                .validate_for(
+                    &turn.text,
+                    &turn.instruction,
+                    true,
+                    turn.negative_performance.is_some(),
+                )
                 .map_err(|e| invalid(format!("turn {}: {e}", i + 1)))?;
         }
         Ok(())
@@ -165,13 +277,7 @@ impl Breeze {
         dialogue: &Dialogue,
         g: &Generation,
     ) -> Result<(Audio, Vec<usize>)> {
-        let mut data = Vec::new();
-        let ends = self.generate_dialogue(dialogue, g, |_, frame| {
-            data.extend_from_slice(frame);
-            Ok(())
-        })?;
-        let codes = AudioCodes::new(data.len() / 16, 16, data)?;
-        Ok((self.codec.decode(&codes)?, ends))
+        Ok(self.generate_dialogue_session(dialogue, g)?.into_audio())
     }
 }
 
@@ -181,6 +287,45 @@ mod tests {
 
     fn example() -> Result<DialogueScript> {
         DialogueScript::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/dialogue.json"))
+    }
+
+    #[test]
+    fn named_performances_and_reference_order() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/performance.json");
+        let mut d = DialogueScript::read(path)?;
+        let g = Generation::default();
+        d.validate(&g)?;
+        assert_eq!(d.guide_speaker().as_deref(), Some("S2"));
+        assert_eq!(
+            d.references()
+                .map(|(id, r)| (id, r.audio.file_name().unwrap().to_str().unwrap()))
+                .collect::<Vec<_>>(),
+            [("S0", "deep.wav"), ("S0", "second.wav"), ("S1", "high.wav")]
+        );
+        assert_eq!(d.turns[3].negative_performance.as_deref(), Some("calm"));
+        d.turns[3].performance = None;
+        assert!(d.validate(&g).is_err());
+        d.turns[3].performance = Some("missing".into());
+        assert!(d.validate(&g).is_err());
+        d.turns[3].performance = Some("excited".into());
+        for i in 2..10 {
+            d.speakers.insert(format!("S{i}"), d.speakers["S0"].clone());
+        }
+        assert!(d.validate(&g).is_err());
+        d.turns.truncate(1);
+        d.validate(&g)
+    }
+
+    #[test]
+    fn reference_lists_are_unambiguous() {
+        for voice in [
+            r#"{"references":[]}"#,
+            r#"{"references":[{"ref_audio":"a.wav","ref_text":"ok"}],"ref_audio":"b.wav"}"#,
+            r#"{"references":[{"ref_audio":"a.wav"}]}"#,
+        ] {
+            let input = format!(r#"{{"speakers":{{"S0":{voice}}},"turns":[]}}"#);
+            assert!(DialogueScript::parse(&json::parse(&input).unwrap(), Path::new(".")).is_err());
+        }
     }
 
     #[test]

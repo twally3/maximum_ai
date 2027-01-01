@@ -1,0 +1,56 @@
+{
+  "speakers": {
+    "S0": {
+      "references": [
+        {
+          "ref_audio": "../../outputs/breeze-dialogue/deep.wav",
+          "ref_text": "I have spent three hundred years studying the ancient arts of magic."
+        },
+        {
+          "ref_audio": "../../outputs/breeze-dialogue/second.wav",
+          "ref_text": "The castle has been empty for years."
+        }
+      ]
+    },
+    "S1": {
+      "ref_audio": "../../outputs/breeze-dialogue/high.wav",
+      "ref_text": "I left my favorite yellow umbrella by the front door this morning."
+    }
+  },
+  "performances": {
+    "excited": {
+      "ref_audio": "../../outputs/breeze-dialogue/excited.wav",
+      "ref_text": "The ice cream truck is outside."
+    },
+    "calm": {
+      "ref_audio": "../../outputs/breeze-dialogue/calm.wav",
+      "ref_text": "The ice cream truck is outside."
+    }
+  },
+  "turns": [
+    {
+      "speaker": "S1",
+      "text": "Did you hear the bell?"
+    },
+    {
+      "speaker": "S0",
+      "text": "The parcel is on the doorstep.",
+      "performance": "excited",
+      "instruction": "Match the previous speaker's emotion, energy and intonation closely, while keeping your own voice.",
+      "cfg_scale": 2.5
+    },
+    {
+      "speaker": "S1",
+      "text": "It's only a new broom.",
+      "instruction": "Speak quietly.",
+      "cfg_scale": 2
+    },
+    {
+      "speaker": "S0",
+      "text": "But this one flies!",
+      "performance": "excited",
+      "negative_performance": "calm",
+      "cfg_scale": 2
+    }
+  ]
+}
