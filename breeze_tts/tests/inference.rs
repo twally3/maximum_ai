@@ -243,3 +243,115 @@ fn warm_timings() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires cached Breeze TTS 2 release"]
+fn continuous_dialogue() -> Result<()> {
+    let model = Breeze::load(&Options {
+        backend: std::env::var("BREEZE_BACKEND")
+            .unwrap_or_else(|_| "cpu".into())
+            .parse()?,
+        local_files_only: true,
+        ..Default::default()
+    })?;
+    let mut g = Generation {
+        max_new_tokens: 120,
+        ..Default::default()
+    };
+    let references = model.codes(&[Request::new("Hi!"), Request::new("Yes.")], &g)?;
+    let mut dialogue = Dialogue {
+        speakers: [
+            (
+                "S0".into(),
+                Reference {
+                    transcript: "Hi!".into(),
+                    codes: references[0].clone(),
+                },
+            ),
+            (
+                "S1".into(),
+                Reference {
+                    transcript: "Yes.".into(),
+                    codes: references[1].clone(),
+                },
+            ),
+        ]
+        .into(),
+        turns: vec![
+            Turn {
+                speaker: "S0".into(),
+                text: "Ready?".into(),
+                ..Default::default()
+            },
+            Turn {
+                speaker: "S1".into(),
+                text: "Yes!".into(),
+                instruction: "Speak quickly.".into(),
+                cfg_scale: Some(4.),
+            },
+            Turn {
+                speaker: "S0".into(),
+                text: "Let's go.".into(),
+                instruction: "Speak softly.".into(),
+                cfg_scale: Some(1.),
+            },
+        ],
+    };
+    let mut frames = Vec::new();
+    let ends = model.generate_dialogue(&dialogue, &g, |turn, frame| {
+        assert!(frame.iter().all(|&code| code < 2048));
+        frames.push((turn, *frame));
+        Ok(())
+    })?;
+    eprintln!("continuous turn ends {ends:?}");
+    assert_eq!(ends.len(), dialogue.turns.len());
+    let mut start = 0;
+    for (turn, &end) in ends.iter().enumerate() {
+        assert!(end > start);
+        assert!(frames[start..end].iter().all(|(i, _)| *i == turn));
+        start = end;
+    }
+    assert_eq!(start, frames.len());
+    // Changing a later scale preserves all earlier frames, including the
+    // first unguided turn. Stop as soon as the new guidance affects a code.
+    dialogue.turns[1].cfg_scale = Some(2.);
+    let mut index = 0;
+    let error = model
+        .generate_dialogue(&dialogue, &g, |turn, frame| {
+            if turn == 0 {
+                assert_eq!(frames[index], (turn, *frame));
+            } else if turn == 1 && frames.get(index) != Some(&(turn, *frame)) {
+                assert!(index >= ends[0]);
+                return Err(native::invalid("guided turn changed"));
+            }
+            index += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "guided turn changed");
+    g.max_new_tokens = dialogue.turns.len();
+    let error = model
+        .generate_dialogue(&dialogue, &g, |_, _| Ok(()))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("turn 1: reached dialogue max_new_tokens")
+    );
+    g.max_new_tokens = 120;
+    dialogue.turns.truncate(1);
+    dialogue.speakers.remove("S1");
+    let mut request = Request::new(&dialogue.turns[0].text);
+    request.reference = Some(dialogue.speakers["S0"].clone());
+    let expected = model.codes(&[request], &g)?.remove(0);
+    g.max_new_tokens = expected.frames;
+    let (audio, ends) = model.synthesize_dialogue(&dialogue, &g)?;
+    assert_eq!(ends, [expected.frames]);
+    assert_eq!(audio.samples, model.codec().decode(&expected)?.samples);
+    dialogue.speakers.get_mut("S0").unwrap().codes = AudioCodes::new(2047, 16, vec![0; 2047 * 16])?;
+    let error = model
+        .generate_dialogue(&dialogue, &g, |_, _| panic!("exhausted context"))
+        .unwrap_err();
+    assert!(error.to_string().contains("2048-position context"));
+    Ok(())
+}

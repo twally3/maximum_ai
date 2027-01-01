@@ -9,7 +9,7 @@ Run AI models locally on macOS with Rust. The workspace uses the Rust standard l
 | [MOSS-SoundEffect v2](moss_sfx/README.md) | Generate 48 kHz mono sound effects from one or more prompts. |
 | [YuE2](yue2/README.md) | Generate a song, edit a score, [cover a recording](yue2/README.md#cover-a-recording) or decode saved latents. |
 | [SheetSage2](sheetsage2/README.md) | Transcribe audio to ABC, MIDI and timed annotations. |
-| [Breeze TTS 2](breeze_tts/README.md) | Design, clone and direct voices in English and Chinese. Stream PCM or synthesize batches over HTTP. |
+| [Breeze TTS 2](breeze_tts/README.md) | Design, clone and direct voices in English and Chinese. Generate [multi-speaker dialogue](breeze_tts/README.md#multi-speaker-dialogue) from JSON. Stream PCM or synthesize batches over HTTP. |
 | [Qwen3-TTS](qwen3_tts/README.md) | Generate or stream speech, clone a voice and encode or decode speech tokens. |
 | [Qwen Image 2.1](qwen_image/README.md) | Generate RGBA PNGs and edit up to ten ordered references with base or Turbo. |
 | [MiniMax H3](minimax_h3/README.md) | Generate video with stereo audio from text, endpoints or ordered references. Supports LightX2V Turbo and Alibaba PAI PDD. |

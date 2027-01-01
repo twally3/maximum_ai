@@ -11,6 +11,7 @@ use std::{
 const HELP: &str = r#"Breeze TTS 2
   breeze_tts download [MODEL]
   breeze_tts [generate|codes] [MODEL] --text TEXT [--output PATH]
+  breeze_tts dialogue [MODEL] --script FILE.json [--output PATH]
   breeze_tts serve [MODEL] [--host 127.0.0.1] [--port 7860]
 
 MODEL defaults to BreezeBlue/Breeze-TTS-2. Also accepts --model PATH under models/.
@@ -22,6 +23,9 @@ MODEL defaults to BreezeBlue/Breeze-TTS-2. Also accepts --model PATH under model
   --[no-]fast-all   --[no-]fast-text-encoder   --[no-]fast-backbone-prefill
   --[no-]fast-backbone-decode   --[no-]fast-depth-decoder   --[no-]fast-codec
 Fast switches prewarm native inference stages. Generate writes streaming PCM16 WAV.
+Dialogue uses a speakers map (S0..S9, ref_audio and ref_text or ref_text_file)
+and a turns array (speaker, text, optional instruction and cfg_scale).
+Paths in JSON are relative to the script. The frame budget covers the whole script.
 BreezeBlue licenses the checkpoint and self-hosted outputs for research and non-commercial use."#;
 
 #[derive(Default)]
@@ -36,6 +40,7 @@ struct Cli {
     audio: Option<PathBuf>,
     transcript: String,
     output: Option<PathBuf>,
+    script: Option<PathBuf>,
     host: String,
     port: u16,
 }
@@ -59,7 +64,18 @@ impl Cli {
             };
             let flag = !arg.starts_with("--no-");
             match arg.replace("--no-fast-", "--fast-").as_str() {
-                "download" | "generate" | "serve" | "codes" if first => cli.command = arg,
+                "download" | "generate" | "serve" | "codes" | "dialogue" if first => {
+                    cli.command = arg
+                }
+                "--script" if cli.command == "dialogue" => cli.script = Some(value()?.into()),
+                "--text" | "--speaker" | "--instruction" | "--ref-text" | "--ref-audio"
+                | "--cfg-scale-ref" | "--cfg-scale-ins"
+                    if cli.command == "dialogue" =>
+                {
+                    return Err(invalid(format!(
+                        "{arg} is not supported by dialogue, set voices and turns in --script"
+                    )));
+                }
                 "--model" => cli.options.model = Some(value()?.into()),
                 "--revision" => cli.options.revision = Some(value()?),
                 "--backend" => cli.options.backend = value()?.parse()?,
@@ -109,6 +125,9 @@ impl Cli {
         }
         if let Some(on) = all {
             cli.fast = FastStages::all(on);
+        }
+        if cli.command == "dialogue" && cli.script.is_none() {
+            return Err(invalid("dialogue requires --script FILE.json"));
         }
         cli.g.dual_cfg = match (reference, instruction) {
             (Some(a), Some(b)) => Some((a, b)),
@@ -210,6 +229,18 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    let script = c.script.as_ref().map(DialogueScript::read).transpose()?;
+    if let Some(script) = &script {
+        script.validate(&c.g)?;
+        for (speaker, voice) in &script.speakers {
+            if !voice.audio.is_file() {
+                return Err(invalid(format!(
+                    "speaker {speaker} reference file not found: {}",
+                    voice.audio.display()
+                )));
+            }
+        }
+    }
     let start = Instant::now();
     let model = Breeze::load(&c.options)?;
     eprintln!(
@@ -222,6 +253,25 @@ fn main() -> Result<()> {
     eprintln!("warmup {:.2} s", start.elapsed().as_secs_f64());
     if c.command == "serve" {
         return server::serve(model, &c.host, c.port, c.fast.chunk_frames());
+    }
+    if let Some(script) = script {
+        let out = c
+            .output
+            .unwrap_or_else(|| "outputs/breeze-dialogue.wav".into());
+        let start = Instant::now();
+        let dialogue = script.prepare(&model)?;
+        let (audio, ends) = model.synthesize_dialogue(&dialogue, &c.g)?;
+        let duration = audio.samples.len() as f64 / RATE as f64;
+        eprintln!(
+            "turn ends {ends:?} frames, {duration:.2} s audio, RTF {:.3}",
+            start.elapsed().as_secs_f64() / duration
+        );
+        if let Some(dir) = out.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        audio.write_wav(&out)?;
+        println!("saved {}", out.display());
+        return Ok(());
     }
     let mut r = Request::new(c.text);
     r.speaker = c.speaker;
@@ -280,9 +330,23 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn dialogue_uses_script_and_shared_sampling_settings() -> Result<()> {
+        let c = parse("dialogue --script lines.json --cfg-scale 2 --seed 91 --max-new-tokens 84")?;
+        assert_eq!(c.script.as_deref(), Some(Path::new("lines.json")));
+        assert_eq!(c.g.cfg_scale, 2.);
+        assert_eq!(c.g.seed, 91);
+        assert_eq!(c.g.max_new_tokens, 84);
+        Ok(())
+    }
+    #[test]
     fn rejects_invalid_requests_without_model() {
         for args in [
             "generate",
+            "dialogue",
+            "dialogue --script lines.json --speaker S0",
+            "dialogue --script lines.json --text override",
+            "dialogue --script lines.json --cfg-scale-ref 2 --cfg-scale-ins 3",
+            "generate --script lines.json --text hi",
             "--text hi --ref-text incomplete",
             "--text hi --ref-audio test.wav",
             "--text hi --cfg-scale 3",

@@ -5,6 +5,7 @@ use qwen3_tts::{
     transformer::{Cache, Rng, sample},
 };
 const BOOK: usize = 2051;
+const CONTEXT: usize = 2048;
 const AUDIO: &str = "depth_decoder.model.embed_tokens.weight";
 const PROJECT: &str = "depth_decoder.model.inputs_embeds_projector";
 
@@ -101,8 +102,8 @@ impl Breeze {
         }
         text::encode(&self.weights, &ids, self.metal)
     }
-    fn reference_prefix(&self, r: &Request, reference: &Reference) -> Result<Matrix> {
-        let mut prefix = self.text(&r.segment(reference.transcript.trim(), false))?;
+    fn reference_prefix(&self, speaker: &str, reference: &Reference) -> Result<Matrix> {
+        let mut prefix = self.text(&segment(speaker, reference.transcript.trim(), ""))?;
         let mut audio = Matrix::zeros(0, 2048);
         for codes in reference
             .codes
@@ -141,6 +142,20 @@ impl Breeze {
             return Err(invalid("prompt exceeds 2048-position context"));
         }
         Ok(branches)
+    }
+
+    fn first_code(
+        &self,
+        states: &[Matrix],
+        g: &Generation,
+        rng: &mut Rng,
+        history: &[usize],
+    ) -> Result<usize> {
+        let mut logits = Vec::with_capacity(states.len() * (BOOK + 1));
+        for x in states {
+            logits.extend(nn::project(&self.weights, "lm_head", x)?.into_values());
+        }
+        choose(&logits, BOOK + 1, g, rng, history)
     }
 
     fn depth_step(
@@ -259,7 +274,7 @@ impl Breeze {
                         })
                 });
                 if !shared {
-                    prefix = self.reference_prefix(r, reference)?;
+                    prefix = self.reference_prefix(&r.speaker, reference)?;
                 }
             } else {
                 prefix = Matrix::zeros(0, 2048);
@@ -294,20 +309,17 @@ impl Breeze {
             let mut frames = vec![];
             let mut next = vec![];
             for (mut s, hidden) in active.into_iter().zip(outputs.chunks_exact(branches)) {
-                let mut logits = Vec::with_capacity(branches * (BOOK + 1));
-                for x in hidden {
-                    let x = last(x);
-                    logits.extend(nn::project(&self.weights, "lm_head", &x)?.into_values());
-                }
-                let first = choose(&logits, BOOK + 1, g, &mut s.rng, &s.history)?;
+                let start = states.len();
+                states.extend(hidden.iter().map(last));
+                let first = self.first_code(&states[start..], g, &mut s.rng, &s.history)?;
                 if first == BOOK {
+                    states.truncate(start);
                     continue;
                 }
                 s.history.push(first);
                 let mut frame = [0; 16];
                 frame[0] = first;
                 frames.push(frame);
-                states.extend(hidden.iter().map(last));
                 next.push(s);
             }
             if next.is_empty() {
@@ -325,6 +337,143 @@ impl Breeze {
             }
         }
         Ok(())
+    }
+
+    // Each branch has its own text length. Reserve all future text and audio
+    // separators before sampling so a long first turn can't crowd them out.
+    fn dialogue_prompts(&self, d: &Dialogue, g: &Generation) -> Result<(Vec<Vec<Matrix>>, usize)> {
+        let guided = d
+            .turns
+            .iter()
+            .any(|t| t.cfg_scale.unwrap_or(g.cfg_scale) != 1.);
+        let mut audio_positions = 0;
+        for (speaker, reference) in &d.speakers {
+            reference
+                .validate()
+                .map_err(|e| invalid(format!("speaker {speaker}: {e}")))?;
+            audio_positions += reference.codes.frames + 1;
+        }
+        if audio_positions >= CONTEXT {
+            return Err(invalid(
+                "dialogue reference audio exhausts the 2048-position context",
+            ));
+        }
+        let mut prefix = Matrix::zeros(0, 2048);
+        for (speaker, reference) in &d.speakers {
+            prefix.append(&self.reference_prefix(speaker, reference)?)?;
+            if prefix.rows() >= CONTEXT {
+                return Err(invalid(
+                    "dialogue references exhaust the 2048-position context",
+                ));
+            }
+        }
+        let mut remaining = vec![CONTEXT; if guided { 2 } else { 1 }];
+        let mut prompts = Vec::new();
+        for (i, turn) in d.turns.iter().enumerate() {
+            let start = if i == 0 {
+                prefix.clone()
+            } else {
+                self.frame_embedding(&[0; 16])?
+            };
+            let mut positive = start.clone();
+            positive.append(&self.text(&segment(
+                &turn.speaker,
+                &turn.text,
+                &turn.instruction,
+            ))?)?;
+            let mut inputs = vec![positive];
+            if guided {
+                if turn.instruction.trim().is_empty() {
+                    inputs.push(inputs[0].clone());
+                } else {
+                    let mut negative = start;
+                    negative.append(&self.text(&segment(&turn.speaker, &turn.text, ""))?)?;
+                    inputs.push(negative);
+                }
+            }
+            for (left, input) in remaining.iter_mut().zip(&inputs) {
+                *left = left.saturating_sub(input.rows());
+                if *left < d.turns.len() {
+                    return Err(invalid(format!(
+                        "turn {}: dialogue prompts exceed the 2048-position context",
+                        i + 1
+                    )));
+                }
+            }
+            prompts.push(inputs);
+        }
+        Ok((prompts, *remaining.iter().min().unwrap()))
+    }
+
+    /// Generate a single continuous sequence. The callback receives the zero-based
+    /// turn index and each frame. Returns exclusive frame offsets at natural EOS.
+    /// A callback error cancels generation. No separator is emitted as audio.
+    pub fn generate_dialogue(
+        &self,
+        d: &Dialogue,
+        g: &Generation,
+        mut emit: impl FnMut(usize, &Frame) -> Result<()>,
+    ) -> Result<Vec<usize>> {
+        d.validate(g)?;
+        let (prompts, capacity) = self.dialogue_prompts(d, g)?;
+        let branches = prompts[0].len();
+        // Keep both histories from the first turn, even if guidance starts later.
+        let mut caches: Vec<_> = (0..branches).map(|_| Cache::new(28)).collect();
+        let mut refs = caches.iter_mut().collect::<Vec<_>>();
+        let mut history = Vec::new();
+        let mut rng = Rng::new(g.seed);
+        let mut ends = Vec::new();
+        let mut settings = g.clone();
+        for (i, mut inputs) in prompts.into_iter().enumerate() {
+            settings.cfg_scale = d.turns[i].cfg_scale.unwrap_or(g.cfg_scale);
+            let start = history.len();
+            let limit = capacity.min(g.max_new_tokens) - (d.turns.len() - i - 1);
+            loop {
+                let out = self
+                    .backbone
+                    .forward_batch(&self.weights, &inputs, &mut refs)?;
+                // Only the backbone retains state across frames. At scale 1 the
+                // negative branch needs no output projection or depth decoding.
+                let active = if settings.cfg_scale == 1. {
+                    1
+                } else {
+                    branches
+                };
+                let states = out[..active].iter().map(last).collect::<Vec<_>>();
+                let first = self.first_code(&states, &settings, &mut rng, &history)?;
+                if first == BOOK {
+                    if history.len() == start {
+                        return Err(invalid(format!("turn {}: model returned no audio", i + 1)));
+                    }
+                    ends.push(history.len());
+                    break;
+                }
+                // Allow EOS after exactly the last available frame.
+                if history.len() >= limit {
+                    let reason = if capacity < g.max_new_tokens {
+                        "2048-position context"
+                    } else {
+                        "max_new_tokens"
+                    };
+                    return Err(invalid(format!(
+                        "turn {}: reached dialogue {reason} limit before EOS",
+                        i + 1
+                    )));
+                }
+                history.push(first);
+                let mut frame = [0; 16];
+                frame[0] = first;
+                self.depth_step(
+                    &states,
+                    std::slice::from_mut(&mut frame),
+                    &mut [&mut rng],
+                    &settings,
+                )?;
+                emit(i, &frame)?;
+                inputs = vec![self.frame_embedding(&frame)?; branches];
+            }
+        }
+        Ok(ends)
     }
 
     /// Exercise selected shapes and populate persistent device and weight caches.

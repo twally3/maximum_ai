@@ -1,0 +1,36 @@
+{
+  "speakers": {
+    "S0": {
+      "ref_audio": "../../outputs/breeze-dialogue/deep.wav",
+      "ref_text": "I have spent three hundred years studying the ancient arts of magic."
+    },
+    "S1": {
+      "ref_audio": "../../outputs/breeze-dialogue/high.wav",
+      "ref_text": "I left my favorite yellow umbrella by the front door this morning."
+    }
+  },
+  "turns": [
+    {
+      "speaker": "S0",
+      "text": "Did you hear that noise?"
+    },
+    {
+      "speaker": "S1",
+      "text": "It came from the kitchen.",
+      "instruction": "Speak very quickly, loudly and excitedly.",
+      "cfg_scale": 4
+    },
+    {
+      "speaker": "S0",
+      "text": "Should we open the door?",
+      "instruction": "Speak very slowly and quietly in a whisper.",
+      "cfg_scale": 2.5
+    },
+    {
+      "speaker": "S1",
+      "text": "Wait, it's just the cat!",
+      "instruction": "Speak calmly, with relief.",
+      "cfg_scale": 1
+    }
+  ]
+}

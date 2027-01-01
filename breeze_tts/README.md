@@ -81,6 +81,64 @@ Generation stops on the backbone EOS token or a length limit.
   override individual choices. The Mac runtime has no CUDA graph capture or
   compiled CUDA shape buckets. See [timings and scope](../BASELINE.md#breeze-tts-2).
 
+## Multi-speaker dialogue
+
+The [example script](examples/dialogue.json) alternates two voices over four
+turns. To try it from the workspace root, first create the two references
+if you don't already have them.
+
+```sh
+target/release/breeze_tts generate --output outputs/breeze-dialogue/deep.wav \
+  --instruction 'A British man with a deep, resonant, elderly voice.' --cfg-scale 4 \
+  --text 'I have spent three hundred years studying the ancient arts of magic.'
+target/release/breeze_tts generate --output outputs/breeze-dialogue/high.wav \
+  --instruction 'An American woman with a bright, high, energetic voice.' --cfg-scale 4 \
+  --text 'I left my favorite yellow umbrella by the front door this morning.'
+```
+
+Run the whole conversation with one command.
+
+```sh
+target/release/breeze_tts dialogue --script breeze_tts/examples/dialogue.json \
+  --seed 42 --output outputs/conversation.wav
+```
+
+For your own script, put the following JSON next to the reference files.
+Paths are relative to the JSON file. Each speaker needs one audio file and
+the matching transcript, supplied as either `ref_text` or `ref_text_file`.
+
+```json
+{
+  "speakers": {
+    "S0": { "ref_audio": "alex.wav", "ref_text_file": "alex.txt" },
+    "S1": { "ref_audio": "sam.wav", "ref_text": "Good morning, everyone." }
+  },
+  "turns": [
+    { "speaker": "S0", "text": "Did you hear that noise?",
+      "instruction": "Speak very slowly and quietly in a whisper.", "cfg_scale": 4 },
+    { "speaker": "S1", "text": "It came from the kitchen.",
+      "instruction": "Speak quickly, with excitement.", "cfg_scale": 2.5 },
+    { "speaker": "S0", "text": "Should we open the door?" }
+  ]
+}
+```
+
+- Use IDs `S0` through `S9`. Each reference enters the prompt once in ID order.
+  Two voices have been tested. Voice identity and delivery can drift.
+- Each turn has its own optional instruction. The positive `cfg_scale` defaults
+  to `--cfg-scale` (1). A scale of 1 uses the directed prompt directly. Other
+  scales require an instruction and guide both decoders against a second
+  context with the same references and speech but no instructions. The two
+  dual guidance flags apply only to single-speaker synthesis.
+- At each natural end of speech, the library feeds an audio separator and
+  the next speaker's text. It keeps the backbone caches, repetition history
+  and random stream. The CLI decodes one continuous sequence with no inserted
+  silence. It reports cumulative turn ends in frames (80 ms each).
+- The **whole conversation** shares `--max-new-tokens` and a 2,048-position
+  context per branch, including references, text, separators and speech.
+  If a turn cannot finish, the command fails before writing the WAV. Shorten
+  the references or script, or increase the frame budget up to 1,500.
+
 ## HTTP API
 
 ```sh
@@ -137,10 +195,32 @@ stream. `generate` reports frames with their input indices. `codes` returns
 code matrices, `synthesize` returns one waveform and `batch` returns ordered
 waveforms. Use `codec()` for direct encoding and decoding. The two sampling
 settings in `Generation` allow independent depth and backbone controls.
-The direct library also accepts `cfg_scale = 0` to use the negative prompt
+Single-speaker library calls also accept `cfg_scale = 0` to use the negative prompt
 alone. Use `with_penalty_processor` to reconcile an explicit first-codebook
 penalty with the configured value. Conflicting penalties are rejected.
 As in Breeze, n-gram blocking is unsupported.
+
+For dialogue, load the script once and reuse its encoded voices.
+
+```rust
+use breeze_tts::{Breeze, DialogueScript, Generation, Options, Result};
+
+fn main() -> Result<()> {
+    let script = DialogueScript::read("breeze_tts/examples/dialogue.json")?;
+    let settings = Generation::default();
+    script.validate(&settings)?;
+    let model = Breeze::load(&Options::default())?;
+    let dialogue = script.prepare(&model)?;
+    let (audio, ends) = model.synthesize_dialogue(&dialogue, &settings)?;
+    eprintln!("Turn ends in frames {ends:?}");
+    audio.write_wav("outputs/conversation.wav")
+}
+```
+
+You can also construct a `Dialogue` from a `BTreeMap<String, Reference>`
+and a `Vec<Turn>`. Use `generate_dialogue` for a callback receiving the
+zero-based turn index and each codec frame. Returning an error cancels
+generation. Both methods report exclusive end offsets in frames.
 
 ## Tests
 
@@ -154,5 +234,6 @@ BREEZE_BACKEND=metal cargo test --release --offline --locked -p breeze_tts \
 Only the last command needs the cached release. Set `BREEZE_BACKEND=cpu`
 for Accelerate. The [inference tests](tests/inference.rs) compare reference
 tokens, streamed and full waveforms, mixed-length batches, partial chunks,
-cancellation, and repeatability. See [third-party notices](../THIRD_PARTY_NOTICES.md#breeze-tts-2)
+dialogue boundaries and guidance changes, cancellation and repeatability.
+See [third-party notices](../THIRD_PARTY_NOTICES.md#breeze-tts-2)
 for attribution and model terms.

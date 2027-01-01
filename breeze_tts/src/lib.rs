@@ -1,10 +1,12 @@
 //! Breeze TTS 2 inference, adapted from BreezeBlue's Apache-2.0 implementation.
 //! Backbone and depth architecture copyright 2025 Sesame and Hugging Face.
 #![forbid(unsafe_code)]
+mod dialogue;
 mod generate;
 pub mod releases;
 mod text;
 mod tokenizer;
+pub use dialogue::{Dialogue, DialogueScript, Turn, VoiceFile};
 pub use native::{Result, runtime::Backend};
 use native::{invalid, json, runtime::ComputeConfig};
 pub use qwen3_tts::{Audio, AudioCodes, transformer::Sampling};
@@ -80,6 +82,50 @@ impl Default for Generation {
 }
 
 impl Generation {
+    fn validate_for(&self, text: &str, instruction: &str, has_reference: bool) -> Result<()> {
+        let positive = |v: f32| v.is_finite() && v > 0.;
+        if text.trim().is_empty() {
+            return Err(invalid("expected non-empty text"));
+        }
+        if !self.cfg_scale.is_finite()
+            || self.cfg_scale < 0.
+            || !(1..=MAX_FRAMES).contains(&self.max_new_tokens)
+        {
+            return Err(invalid(
+                "expected nonnegative cfg_scale and 1..=1500 new tokens",
+            ));
+        }
+        if self.cfg_scale != 1. && instruction.trim().is_empty() {
+            return Err(invalid("guidance requires an instruction"));
+        }
+        if let Some((a, b)) = self.dual_cfg
+            && (!a.is_finite()
+                || !b.is_finite()
+                || !has_reference
+                || instruction.trim().is_empty()
+                || self.cfg_scale != 1.)
+        {
+            return Err(invalid(
+                "dual guidance requires reference and instruction, finite scales and cfg_scale=1",
+            ));
+        }
+        for s in [&self.backbone, &self.depth] {
+            if !positive(s.temperature)
+                || !positive(s.repetition_penalty)
+                || !positive(s.top_p)
+                || s.top_p > 1.
+            {
+                return Err(invalid("invalid sampling parameters"));
+            }
+        }
+        if self.depth.repetition_penalty != 1. {
+            return Err(invalid(
+                "repetition penalty applies only to the first codebook",
+            ));
+        }
+        Ok(())
+    }
+
     /// Merge an explicit generated-token penalty with the generation settings.
     /// An enabled penalty is applied once, even when both values agree.
     pub fn with_penalty_processor(mut self, penalty: f32) -> Result<Self> {
@@ -100,6 +146,22 @@ pub struct Reference {
     pub transcript: String,
     pub codes: AudioCodes,
 }
+impl Reference {
+    fn validate(&self) -> Result<()> {
+        if self.transcript.trim().is_empty()
+            || self.codes.quantizers != 16
+            || self.codes.frames == 0
+            || self.codes.frames >= 2048
+            || self.codes.data.len() != self.codes.frames * 16
+            || self.codes.data.iter().any(|&c| c >= 2048)
+        {
+            return Err(invalid(
+                "expected reference transcript and valid 16-codebook reference audio",
+            ));
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Request {
     pub text: String,
@@ -117,73 +179,30 @@ impl Request {
         }
     }
     pub fn validate(&self, settings: &Generation) -> Result<()> {
-        let positive = |v: f32| v.is_finite() && v > 0.;
-        if self.text.trim().is_empty() {
-            return Err(invalid("expected non-empty text"));
+        if let Some(r) = &self.reference {
+            r.validate()?;
         }
-        if !settings.cfg_scale.is_finite()
-            || settings.cfg_scale < 0.
-            || !(1..=MAX_FRAMES).contains(&settings.max_new_tokens)
-        {
-            return Err(invalid(
-                "expected nonnegative cfg_scale and 1..=1500 new tokens",
-            ));
-        }
-        if settings.cfg_scale != 1. && self.instruction.trim().is_empty() {
-            return Err(invalid("guidance requires an instruction"));
-        }
-        if let Some((a, b)) = settings.dual_cfg
-            && (!a.is_finite()
-                || !b.is_finite()
-                || self.reference.is_none()
-                || self.instruction.trim().is_empty()
-                || settings.cfg_scale != 1.)
-        {
-            return Err(invalid(
-                "dual guidance requires reference and instruction, finite scales and cfg_scale=1",
-            ));
-        }
-        if let Some(r) = &self.reference
-            && (r.transcript.trim().is_empty()
-                || r.codes.quantizers != 16
-                || r.codes.frames == 0
-                || r.codes.frames >= 2048
-                || r.codes.data.len() != r.codes.frames * 16
-                || r.codes.data.iter().any(|&c| c >= 2048))
-        {
-            return Err(invalid(
-                "expected reference transcript and valid 16-codebook reference audio",
-            ));
-        }
-        for s in [&settings.backbone, &settings.depth] {
-            if !positive(s.temperature)
-                || !positive(s.repetition_penalty)
-                || !positive(s.top_p)
-                || s.top_p > 1.
-            {
-                return Err(invalid("invalid sampling parameters"));
-            }
-        }
-        if settings.depth.repetition_penalty != 1. {
-            return Err(invalid(
-                "repetition penalty applies only to the first codebook",
-            ));
-        }
-        Ok(())
+        settings.validate_for(&self.text, &self.instruction, self.reference.is_some())
     }
     fn segment(&self, text: &str, instruct: bool) -> String {
-        let s = &self.speaker;
-        let mut prefix = if s.is_empty() || s.starts_with('[') && s.ends_with(']') {
-            s.clone()
-        } else {
-            format!("[{s}]")
-        };
-        if instruct && !self.instruction.trim().is_empty() {
-            prefix.push_str(&format!("<ins_bos>{}<ins_eos>", self.instruction.trim()));
-        }
-        prefix.push_str(text);
-        prefix
+        segment(
+            &self.speaker,
+            text,
+            if instruct { &self.instruction } else { "" },
+        )
     }
+}
+fn segment(s: &str, text: &str, instruction: &str) -> String {
+    let mut prefix = if s.is_empty() || s.starts_with('[') && s.ends_with(']') {
+        s.to_owned()
+    } else {
+        format!("[{s}]")
+    };
+    if !instruction.trim().is_empty() {
+        prefix.push_str(&format!("<ins_bos>{}<ins_eos>", instruction.trim()));
+    }
+    prefix.push_str(text);
+    prefix
 }
 
 pub struct Breeze {
