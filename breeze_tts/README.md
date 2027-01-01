@@ -34,6 +34,52 @@ for Accelerate, or `--backend metal` to require a GPU. Build with
 `--no-default-features` for a CPU-only binary. CPU projections cache FP32
 weights as needed. Leave extra memory for these and for batched requests.
 
+## Cargo examples
+
+Run any example from the workspace root. Each calls the Rust library directly
+and generates its own synthetic recordings. You can run them in any order
+without supplying audio or running the CLI first.
+
+```sh
+cargo run --release -p breeze_tts --example voice_design
+cargo run --release -p breeze_tts --example performance_transfer
+```
+
+Replace `voice_design` with any name below. The program prints its output
+directory under `outputs/breeze-examples/<name>/`. Repeat runs use fresh
+directories such as `voice_design-2`. WAV files are mono 24 kHz PCM16.
+
+| Example | What to try |
+| --- | --- |
+| [`voice_design`](examples/voice_design.rs) | Compare `deep.wav` and `high.wav` from the same sentence and seed with different voice descriptions. |
+| [`voice_clone`](examples/voice_clone.rs) | Compare `single.wav` and `multiple.wav` with one or two ordered reference clips. |
+| [`voice_direction`](examples/voice_direction.rs) | Listen to the same speaker whisper and call out a warning in `whisper.wav` and `urgent.wav` at CFG 4. |
+| [`performance_transfer`](examples/performance_transfer.rs) | Compare `audio-only.wav`, `directed.wav` and `contrast.wav` using a different speaker's delivery. |
+| [`continuation`](examples/continuation.rs) | Compare `opening.wav` with `full.wav`. A second take drops the final reference frame and saves only the new speech in `trimmed-ending.wav`. |
+| [`dialogue`](examples/dialogue.rs) | Render [four scripted turns](examples/dialogue.json) into `conversation.wav` and print their end times. |
+| [`regeneration`](examples/regeneration.rs) | Reopen a saved session and replace turn two. Compare `original.wav`, `revised.wav` and `replacement.wav`. The example checks that all other turns retain identical samples. |
+| [`streaming`](examples/streaming.rs) | Measure time to first audio, consume 80 ms PCM frames in a callback and save `stream.wav`. |
+| [`batch`](examples/batch.rs) | Synthesize independent English and Chinese lines together and save `1.wav`, `2.wav` and `3.wav` in input order. |
+
+In `performance_transfer`, compare `contrast.wav` with `reversed.wav` to hear
+what happens when the excited and calm guides swap roles at the same seed
+and CFG 2. The example uses the same transcript for both guides and adds
+trailing silence to the shorter synthetic reading if needed. That gives the
+two guides equal encoded lengths for contrast. When using the CLI, prepare
+the guides yourself.
+
+To use only cached weights, pass `--local-files-only` after Cargo's `--`.
+All nine examples also accept `--backend auto|cpu|metal` and `--help`.
+
+```sh
+cargo run --release --offline --locked -p breeze_tts --example regeneration -- --local-files-only --backend metal
+cargo build --offline --locked -p breeze_tts --examples
+```
+
+Building the examples and running the standard tests require no model files.
+The [shared setup](examples/common/mod.rs) handles loading, output directories
+and synthetic reference recordings.
+
 ## Voice design, cloning and direction
 
 An instruction alone designs a voice. Reference audio and its complete

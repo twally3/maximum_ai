@@ -74,7 +74,10 @@ cargo run --release --locked -p breeze_tts -- generate --fast-all \
   --text "Good morning. Welcome to the show." --output outputs/hello.wav
 ```
 
-BreezeBlue restricts the weights and self-hosted outputs to research and non-commercial use.
+The [Breeze Cargo examples](breeze_tts/README.md#cargo-examples) demonstrate
+voice design, performance transfer, dialogue editing and more with synthetic
+recordings. BreezeBlue restricts the weights and self-hosted outputs to
+research and non-commercial use.
 
 ### Generate an image
 
