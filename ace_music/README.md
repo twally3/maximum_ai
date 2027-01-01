@@ -159,6 +159,8 @@ To cache a style or voice for repeated use, run `target/release/ace_music refere
 
 The tokenizer uses the caption “Solo singing voice, a cappella, no instruments” with the clip's words for voice references and “A song” without lyrics for style references. Cached references keep their existing tokens and latents. To apply the current resampling and captions, run `reference` again on the source recording and save to a new directory.
 
+For comparisons with MLX, [reuse the original application's saved voice reference](bench/VOICE.md). This preserves the exact tokens, latent rows and words. Encoding the same audio separately can change the composition even with the same seed.
+
 ### Saving progress
 
 ```sh
