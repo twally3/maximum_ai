@@ -107,6 +107,10 @@ impl Qwen3TTSTokenizer {
         let snapshot = source.resolve(cache, &crate::releases::TOKENIZER)?;
         let directory = snapshot.path();
         let config = crate::json::read(directory.join("config.json"))?;
+        Self::from_weights(config, Weights::load(directory, metal)?)
+    }
+    /// Construct the codec from a verified bundled component.
+    pub fn from_weights(config: Value, weights: Weights) -> Result<Self> {
         if config.get("model_type")?.string()? != "qwen3_tts_tokenizer_12hz" {
             return Err(invalid("expected Qwen3-TTS 12 Hz tokenizer checkpoint"));
         }
@@ -134,7 +138,7 @@ impl Qwen3TTSTokenizer {
         let upsample_rate = config.get("decode_upsample_rate")?.usize()?;
         let quantizers = config.get("encoder_valid_num_quantizers")?.usize()?;
         Ok(Self {
-            weights: Weights::load(directory, metal)?,
+            weights,
             config,
             encoder,
             decoder,
@@ -428,7 +432,26 @@ impl Qwen3TTSTokenizer {
         }
         Ok(vec![self.decode(&AudioCodes::from_json(value)?)?])
     }
+    /// Start a new independent causal decoder. Only new frames are supplied to each call.
+    pub fn stream(&self) -> DecoderStream<'_> {
+        DecoderStream {
+            codec: self,
+            state: DecoderState::new(self.decoder.config.layers, true),
+        }
+    }
     fn decode_chunk(&self, codes: &AudioCodes, skip: usize) -> Result<Vec<f32>> {
+        self.decode_step(
+            codes,
+            skip,
+            &mut DecoderState::new(self.decoder.config.layers, false),
+        )
+    }
+    fn decode_step(
+        &self,
+        codes: &AudioCodes,
+        skip: usize,
+        state: &mut DecoderState,
+    ) -> Result<Vec<f32>> {
         let dc = self.config.get("decoder_config")?;
         let mut hidden = self.decode_quantizers("decoder.quantizer.rvq_first", codes, 0, 1)?;
         hidden.add(&self.decode_quantizers(
@@ -437,13 +460,11 @@ impl Qwen3TTSTokenizer {
             1,
             codes.quantizers - 1,
         )?)?;
-        hidden = nn::causal_conv(&self.weights, "decoder.pre_conv.conv", &hidden, 1, 1, 1)?;
+        hidden = state.causal(&self.weights, "decoder.pre_conv.conv", &hidden, 1, 1)?;
         hidden = nn::project(&self.weights, "decoder.pre_transformer.input_proj", &hidden)?;
-        hidden = self.decoder.forward(
-            &self.weights,
-            &hidden,
-            &mut Cache::new(self.decoder.config.layers),
-        )?;
+        hidden = self
+            .decoder
+            .forward(&self.weights, &hidden, &mut state.cache)?;
         // Attention needs the full window. The causal upsampler only needs
         // the last DECODE_CONTEXT frames before the requested waveform.
         if skip > 0 {
@@ -456,21 +477,18 @@ impl Qwen3TTSTokenizer {
         )?;
         for (i, factor) in dc.get("upsampling_ratios")?.array()?.iter().enumerate() {
             let factor = factor.usize()?;
-            hidden = nn::transposed_conv(
+            hidden = state.upsample(
                 &self.weights,
                 &format!("decoder.upsample.{i}.0.conv"),
                 &hidden,
                 factor,
-                1,
-                0,
                 0,
             )?;
             let prefix = format!("decoder.upsample.{i}.1");
-            let mut branch = nn::causal_conv(
+            let mut branch = state.causal(
                 &self.weights,
                 &format!("{prefix}.dwconv.conv"),
                 &hidden,
-                1,
                 1,
                 hidden.cols,
             )?;
@@ -487,39 +505,35 @@ impl Qwen3TTSTokenizer {
             branch.scale_weight(self.weights.get(&format!("{prefix}.gamma"))?)?;
             hidden.add(&branch)?;
         }
-        hidden = nn::causal_conv(&self.weights, "decoder.decoder.0.conv", &hidden, 1, 1, 1)?;
+        hidden = state.causal(&self.weights, "decoder.decoder.0.conv", &hidden, 1, 1)?;
         let rates = dc.get("upsample_rates")?.array()?;
         for (i, rate) in rates.iter().enumerate() {
             let rate = rate.usize()?;
             let prefix = format!("decoder.decoder.{}.block", i + 1);
             snake(&self.weights, &format!("{prefix}.0"), &mut hidden)?;
-            hidden = nn::transposed_conv(
+            hidden = state.upsample(
                 &self.weights,
                 &format!("{prefix}.1.conv"),
                 &hidden,
                 rate,
-                1,
-                0,
                 rate,
             )?;
             for (j, dilation) in [1, 3, 9].into_iter().enumerate() {
                 let prefix = format!("{prefix}.{}", j + 2);
                 let mut branch = hidden.clone();
                 snake(&self.weights, &format!("{prefix}.act1"), &mut branch)?;
-                branch = nn::causal_conv(
+                branch = state.causal(
                     &self.weights,
                     &format!("{prefix}.conv1.conv"),
                     &branch,
-                    1,
                     dilation,
                     1,
                 )?;
                 snake(&self.weights, &format!("{prefix}.act2"), &mut branch)?;
-                branch = nn::causal_conv(
+                branch = state.causal(
                     &self.weights,
                     &format!("{prefix}.conv2.conv"),
                     &branch,
-                    1,
                     1,
                     1,
                 )?;
@@ -531,11 +545,10 @@ impl Qwen3TTSTokenizer {
             &format!("decoder.decoder.{}", rates.len() + 1),
             &mut hidden,
         )?;
-        hidden = nn::causal_conv(
+        hidden = state.causal(
             &self.weights,
             &format!("decoder.decoder.{}.conv", rates.len() + 2),
             &hidden,
-            1,
             1,
             1,
         )?;
@@ -624,6 +637,105 @@ impl Qwen3TTSTokenizer {
         )
     }
 }
+pub struct DecoderStream<'a> {
+    codec: &'a Qwen3TTSTokenizer,
+    state: DecoderState,
+}
+impl DecoderStream<'_> {
+    pub fn decode(&mut self, codes: &AudioCodes) -> Result<Vec<f32>> {
+        if codes.frames == 0
+            || codes.quantizers != self.codec.quantizers
+            || codes.frames.checked_mul(codes.quantizers) != Some(codes.data.len())
+        {
+            return Err(invalid("invalid streaming audio code shape"));
+        }
+        self.codec.decode_step(codes, 0, &mut self.state)
+    }
+}
+
+struct DecoderState {
+    cache: Cache,
+    history: Option<std::collections::HashMap<String, Matrix>>,
+}
+impl DecoderState {
+    fn new(layers: usize, streaming: bool) -> Self {
+        Self {
+            cache: Cache::new(layers),
+            history: streaming.then(Default::default),
+        }
+    }
+
+    // Keep just the receptive field. The first call uses the normal zero padding.
+    fn prefix(&mut self, key: &str, x: &Matrix, count: usize) -> Result<Option<Matrix>> {
+        let Some(history) = &mut self.history else {
+            return Ok(None);
+        };
+        if count == 0 {
+            return Ok(None);
+        }
+        let mut joined = history.remove(key);
+        if let Some(prev) = &mut joined {
+            prev.append(x)?;
+        }
+        let input = joined.as_ref().unwrap_or(x);
+        history.insert(
+            key.to_owned(),
+            input.slice_rows(input.rows.saturating_sub(count), input.rows),
+        );
+        Ok(joined)
+    }
+    fn causal(
+        &mut self,
+        w: &Weights,
+        key: &str,
+        x: &Matrix,
+        dilation: usize,
+        groups: usize,
+    ) -> Result<Matrix> {
+        let weight = w.get(&format!("{key}.weight"))?;
+        let kernel = weight
+            .shape
+            .get(2)
+            .copied()
+            .filter(|k| *k > 0)
+            .ok_or_else(|| invalid("invalid decoder kernel"))?;
+        let left = (kernel - 1) * dilation;
+        let joined = self.prefix(key, x, left)?;
+        let input = joined.as_ref().unwrap_or(x);
+        nn::conv(
+            input,
+            weight,
+            w.optional(&format!("{key}.bias")),
+            1,
+            dilation,
+            groups,
+            left - (input.rows - x.rows),
+            0,
+        )
+    }
+    fn upsample(
+        &mut self,
+        w: &Weights,
+        key: &str,
+        x: &Matrix,
+        stride: usize,
+        trim: usize,
+    ) -> Result<Matrix> {
+        // The overlap of a 2*stride kernel is one previous input row.
+        let joined = self.prefix(key, x, trim.div_ceil(stride))?;
+        let input = joined.as_ref().unwrap_or(x);
+        nn::transposed_conv(
+            w,
+            key,
+            input,
+            stride,
+            1,
+            (input.rows - x.rows) * stride,
+            trim,
+        )
+    }
+}
+
 fn codebook(weights: &Weights, prefix: &str, sum_name: &str) -> Result<Matrix> {
     let sum = weights.get(&format!("{prefix}.{sum_name}"))?;
     sum.normalized_rows(

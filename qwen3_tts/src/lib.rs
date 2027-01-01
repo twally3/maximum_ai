@@ -7,6 +7,7 @@ compile_error!("qwen3_tts requires macOS (Apple Accelerate and CoreFoundation)")
 
 pub mod audio;
 mod checkpoint;
+pub use checkpoint::Weights;
 pub mod codec;
 pub mod releases;
 pub mod runtime;

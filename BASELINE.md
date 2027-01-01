@@ -1649,3 +1649,52 @@ signal similarity on specific prompts. They do not demonstrate bitwise
 identity, listener preference or equivalence to the CUDA backend.
 The [validation instructions](moss_sfx/VALIDATION.md) include all prompts,
 settings, reference adaptations and reproduction commands.
+
+## Breeze TTS 2
+
+Measured on Apple M3 Max, macOS 27.3.1, rustc 1.100.1, release mode.
+The [BreezeBlue source](https://github.com/breezeblue-ai/breeze-tts/tree/a43d19e718b322e1cb3b2aa66f6d37d7945f4b21)
+and Rust used the [same checkpoint](breeze_tts/src/releases.rs), revision
+`3e28c5151381a722f1d8661b4118c298caa77aa4`. The source used Python 3.13,
+PyTorch 2.9.1, Transformers 4.57.3 and eight Torch CPU threads. Load
+`BreezeForConditionalGeneration` with eager attention and call
+`.to(torch.float32).eval()` on the whole model. Requesting FP32 at load
+alone left the text encoder in BF16, causing a projection dtype error.
+
+Use `update_generation_config_for_breeze`, the S0 templates and
+`prepare_inputs`. Time `model.generate` with `output_audio=False`,
+`max_new_tokens=3`, `do_sample=False`, `depth_decoder_do_sample=False`,
+repetition penalty 1.1 and seed 42. Measure prompt encoding through the
+last generated codebook, excluding tokenizer preparation in Python,
+model loading, warmup and waveform decoding. Rust includes tokenization.
+The values below are medians in seconds with ranges after discarding one
+warmup for each prompt.
+
+| Prompt | Runs | PyTorch CPU | Rust CPU | Rust Metal |
+| --- | ---: | ---: | ---: | ---: |
+| Hello world! | 5 | 1.389 (1.366–1.453) | 1.187 (1.173–1.209) | 0.248 (0.239–0.249) |
+| (sigh) Hello. with “Speak clearly.” and CFG 4 | 3 | 5.072 (5.063–5.083) | 2.899 (2.898–2.928) | 0.401 (0.396–0.402) |
+
+The [checkpoint test](breeze_tts/tests/inference.rs) checks all 240
+greedy output IDs across five three-frame cases. These include the
+two prompts above, Chinese with an inline vocal event, cloning and
+direction. The last two cases use a fixed two-frame reference code
+matrix in place of audio encoding. Both Rust backends matched all IDs.
+The tests also check streamed samples against full decoding to 1e-4.
+
+For a separate end-to-end measurement, the warmed Metal path generated
+“Good morning. Welcome to the show.” with seed 42 and default sampling.
+The three runs returned 57,600 mono samples each at 24 kHz. First audio
+arrived after 150, 171 and 169 ms, with real-time factors of 0.892,
+0.901 and 0.892 respectively. These include decoding and exclude setup.
+The local Mac cannot run the reference CUDA graphs. The measurements
+establish CPU code-generation performance for these inputs only.
+The published H100 streaming results use different hardware and precision.
+
+```sh
+cargo run --release --offline --locked -p breeze_tts -- download
+BREEZE_BACKEND=cpu cargo test --release --offline --locked -p breeze_tts \
+  --no-default-features --test inference -- --ignored --nocapture --test-threads=1
+BREEZE_BACKEND=metal cargo test --release --offline --locked -p breeze_tts \
+  --test inference -- --ignored --nocapture --test-threads=1
+```

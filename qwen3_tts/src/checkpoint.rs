@@ -99,7 +99,10 @@ pub struct Weights {
 }
 impl Weights {
     pub(crate) fn load(directory: &Path, metal: bool) -> Result<Self> {
-        let mapped = shared::Weights::open(directory)?;
+        Self::from_mapped(shared::Weights::open(directory)?, metal)
+    }
+    /// Attach the projection caches to an already verified set of tensors.
+    pub fn from_mapped(mapped: shared::Weights, metal: bool) -> Result<Self> {
         let mut tensors = BTreeMap::new();
         for name in mapped.names() {
             let raw = mapped.tensor(name)?;

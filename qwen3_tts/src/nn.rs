@@ -37,11 +37,11 @@ impl Matrix {
             data: data.into(),
         })
     }
-    pub(crate) fn on_device(mut self, metal: bool) -> Self {
+    pub fn on_device(mut self, metal: bool) -> Self {
         self.metal = metal;
         self
     }
-    pub(crate) fn into_values(self) -> Vec<f32> {
+    pub fn into_values(self) -> Vec<f32> {
         #[cfg(feature = "metal")]
         {
             self.data.into_vec()
@@ -83,6 +83,9 @@ impl Matrix {
             cols: data.len(),
             data: data.into(),
         }
+    }
+    pub fn rows(&self) -> usize {
+        self.rows
     }
     pub fn row(&self, i: usize) -> &[f32] {
         &self.data[i * self.cols..(i + 1) * self.cols]
@@ -198,7 +201,7 @@ impl Matrix {
         }
         Ok(())
     }
-    pub(crate) fn append(&mut self, other: &Self) -> Result<()> {
+    pub fn append(&mut self, other: &Self) -> Result<()> {
         if self.cols != other.cols {
             return Err(invalid("append shape mismatch"));
         }

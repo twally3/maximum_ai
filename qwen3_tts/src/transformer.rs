@@ -94,6 +94,7 @@ pub struct Transformer {
     pub layer_scale: bool,
     pub gated_mlp: bool,
     pub layer_norm: bool,
+    frequencies: Option<Vec<f32>>,
 }
 impl Transformer {
     pub fn qwen(config: Config, prefix: impl Into<String>) -> Self {
@@ -104,7 +105,24 @@ impl Transformer {
             layer_scale: false,
             gated_mlp: true,
             layer_norm: false,
+            frequencies: None,
         }
+    }
+    /// Override the default RoPE schedule for a model sharing Qwen layers.
+    pub fn set_frequencies(&mut self, values: Vec<f32>) -> Result<()> {
+        if values.len() != self.config.head_dim / 2 || !values.iter().all(|x| x.is_finite()) {
+            return Err(invalid("invalid rotary frequencies"));
+        }
+        self.frequencies = Some(values);
+        Ok(())
+    }
+    fn frequencies(&self) -> Vec<f32> {
+        let dim = self.config.head_dim;
+        self.frequencies.clone().unwrap_or_else(|| {
+            (0..dim / 2)
+                .map(|i| self.config.theta.powf(-((2 * i) as f32) / dim as f32))
+                .collect()
+        })
     }
     fn normalize(&self, weights: &Weights, prefix: &str, x: &Matrix) -> Result<Matrix> {
         nn::norm_weight(
@@ -128,10 +146,7 @@ impl Transformer {
         #[cfg(feature = "metal")]
         let angles = if weights.metal {
             let dim = self.config.head_dim;
-            let half = dim / 2;
-            let frequencies: Vec<_> = (0..half)
-                .map(|i| self.config.theta.powf(-((2 * i) as f32) / dim as f32))
-                .collect();
+            let frequencies = self.frequencies();
             let mut table = Vec::with_capacity(input.rows * dim);
             for t in 0..input.rows {
                 for &f in &frequencies {
@@ -170,7 +185,7 @@ impl Transformer {
             Ok(hidden)
         }
     }
-    pub(crate) fn forward_batch(
+    pub fn forward_batch(
         &self,
         weights: &Weights,
         inputs: &[Matrix],
@@ -198,9 +213,7 @@ impl Transformer {
             if weights.metal {
                 let dim = self.config.head_dim;
                 let mut table = Vec::with_capacity(x.rows * dim);
-                let frequencies: Vec<_> = (0..dim / 2)
-                    .map(|i| self.config.theta.powf(-((2 * i) as f32) / dim as f32))
-                    .collect();
+                let frequencies = self.frequencies();
                 for t in 0..x.rows {
                     for &f in &frequencies {
                         let (s, c) = ((position + t) as f32 * f).sin_cos();
@@ -439,8 +452,9 @@ impl Transformer {
             )?;
             return Ok(Matrix::device(q.rows, q.cols, output));
         }
-        rope(&mut q, c.head_dim, c.theta, position);
-        rope(&mut k, c.head_dim, c.theta, position);
+        let freq = self.frequencies();
+        rope(&mut q, c.head_dim, &freq, position);
+        rope(&mut k, c.head_dim, &freq, position);
         let width = k.cols;
         cache.keys.extend_from_slice(&k.data);
         cache.values.extend_from_slice(&v.data);
@@ -489,11 +503,8 @@ impl Transformer {
         Ok(output)
     }
 }
-fn rope(x: &mut Matrix, dim: usize, theta: f32, position: usize) {
+fn rope(x: &mut Matrix, dim: usize, frequencies: &[f32], position: usize) {
     let half = dim / 2;
-    let frequencies: Vec<_> = (0..half)
-        .map(|i| theta.powf(-((2 * i) as f32) / dim as f32))
-        .collect();
     for t in 0..x.rows {
         for head in x.data[t * x.cols..(t + 1) * x.cols].chunks_mut(dim) {
             for i in 0..half {

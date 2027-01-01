@@ -1,0 +1,432 @@
+//! Breeze TTS 2 inference, adapted from BreezeBlue's Apache-2.0 implementation.
+//! Backbone and depth architecture copyright 2025 Sesame and Hugging Face.
+#![forbid(unsafe_code)]
+mod generate;
+pub mod releases;
+mod text;
+mod tokenizer;
+pub use native::{Result, runtime::Backend};
+use native::{invalid, json, runtime::ComputeConfig};
+pub use qwen3_tts::{Audio, AudioCodes, transformer::Sampling};
+use qwen3_tts::{
+    Qwen3TTSTokenizer, Weights,
+    transformer::{Config, Transformer},
+};
+use std::path::PathBuf;
+pub use tokenizer::Tokenizer;
+
+pub const RATE: u32 = 24000;
+pub const MAX_FRAMES: usize = 1500;
+pub const MAX_BATCH: usize = 128;
+pub type Frame = [usize; 16];
+
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    pub model: Option<PathBuf>,
+    pub revision: Option<String>,
+    pub local_files_only: bool,
+    pub backend: Backend,
+}
+#[derive(Debug, Clone, Default, Copy)]
+pub struct FastStages {
+    pub text_encoder: bool,
+    pub backbone_prefill: bool,
+    pub backbone_decode: bool,
+    pub depth_decoder: bool,
+    pub codec: bool,
+}
+impl FastStages {
+    pub fn chunk_frames(self) -> usize {
+        if self.codec { 1 } else { 2 }
+    }
+    pub fn all(on: bool) -> Self {
+        Self {
+            text_encoder: on,
+            backbone_prefill: on,
+            backbone_decode: on,
+            depth_decoder: on,
+            codec: on,
+        }
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Generation {
+    pub seed: u64,
+    pub max_new_tokens: usize,
+    /// Scale 0 selects only the negative prompt in the direct library API.
+    pub cfg_scale: f32,
+    /// Separate reference and instruction weights for three-way guidance.
+    pub dual_cfg: Option<(f32, f32)>,
+    pub backbone: Sampling,
+    pub depth: Sampling,
+}
+impl Default for Generation {
+    fn default() -> Self {
+        Self {
+            seed: 42,
+            max_new_tokens: MAX_FRAMES,
+            cfg_scale: 1.,
+            dual_cfg: None,
+            backbone: Sampling {
+                repetition_penalty: 1.1,
+                ..Default::default()
+            },
+            depth: Sampling {
+                repetition_penalty: 1.,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl Generation {
+    /// Merge an explicit generated-token penalty with the generation settings.
+    /// An enabled penalty is applied once, even when both values agree.
+    pub fn with_penalty_processor(mut self, penalty: f32) -> Result<Self> {
+        let configured = self.backbone.repetition_penalty;
+        if !penalty.is_finite() || penalty <= 0. {
+            return Err(invalid("expected a finite positive repetition penalty"));
+        }
+        if configured != 1. && configured != penalty {
+            return Err(invalid("conflicting repetition penalties"));
+        }
+        self.backbone.repetition_penalty = penalty;
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Reference {
+    pub transcript: String,
+    pub codes: AudioCodes,
+}
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub text: String,
+    pub speaker: String,
+    pub instruction: String,
+    pub reference: Option<Reference>,
+}
+impl Request {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            speaker: "S0".into(),
+            instruction: String::new(),
+            reference: None,
+        }
+    }
+    pub fn validate(&self, settings: &Generation) -> Result<()> {
+        let positive = |v: f32| v.is_finite() && v > 0.;
+        if self.text.trim().is_empty() {
+            return Err(invalid("expected non-empty text"));
+        }
+        if !settings.cfg_scale.is_finite()
+            || settings.cfg_scale < 0.
+            || !(1..=MAX_FRAMES).contains(&settings.max_new_tokens)
+        {
+            return Err(invalid(
+                "expected nonnegative cfg_scale and 1..=1500 new tokens",
+            ));
+        }
+        if settings.cfg_scale != 1. && self.instruction.trim().is_empty() {
+            return Err(invalid("guidance requires an instruction"));
+        }
+        if let Some((a, b)) = settings.dual_cfg
+            && (!a.is_finite()
+                || !b.is_finite()
+                || self.reference.is_none()
+                || self.instruction.trim().is_empty()
+                || settings.cfg_scale != 1.)
+        {
+            return Err(invalid(
+                "dual guidance requires reference and instruction, finite scales and cfg_scale=1",
+            ));
+        }
+        if let Some(r) = &self.reference
+            && (r.transcript.trim().is_empty()
+                || r.codes.quantizers != 16
+                || r.codes.frames == 0
+                || r.codes.frames >= 2048
+                || r.codes.data.len() != r.codes.frames * 16
+                || r.codes.data.iter().any(|&c| c >= 2048))
+        {
+            return Err(invalid(
+                "expected reference transcript and valid 16-codebook reference audio",
+            ));
+        }
+        for s in [&settings.backbone, &settings.depth] {
+            if !positive(s.temperature)
+                || !positive(s.repetition_penalty)
+                || !positive(s.top_p)
+                || s.top_p > 1.
+            {
+                return Err(invalid("invalid sampling parameters"));
+            }
+        }
+        if settings.depth.repetition_penalty != 1. {
+            return Err(invalid(
+                "repetition penalty applies only to the first codebook",
+            ));
+        }
+        Ok(())
+    }
+    fn segment(&self, text: &str, instruct: bool) -> String {
+        let s = &self.speaker;
+        let mut prefix = if s.is_empty() || s.starts_with('[') && s.ends_with(']') {
+            s.clone()
+        } else {
+            format!("[{s}]")
+        };
+        if instruct && !self.instruction.trim().is_empty() {
+            prefix.push_str(&format!("<ins_bos>{}<ins_eos>", self.instruction.trim()));
+        }
+        prefix.push_str(text);
+        prefix
+    }
+}
+
+pub struct Breeze {
+    weights: Weights,
+    metal: bool,
+    tokenizer: Tokenizer,
+    codec: Qwen3TTSTokenizer,
+    backbone: Transformer,
+    depth: Transformer,
+}
+impl Breeze {
+    pub fn load(options: &Options) -> Result<Self> {
+        let compute = ComputeConfig {
+            backend: options.backend,
+            ..Default::default()
+        }
+        .resolve(cfg!(feature = "metal"))?;
+        let metal = compute.metal_enabled();
+        let dir = releases::resolve(
+            options
+                .model
+                .as_deref()
+                .unwrap_or_else(|| releases::BREEZE.id.as_ref()),
+            options.revision.as_deref(),
+            options.local_files_only,
+        )?;
+        let config = json::read(dir.join("config.json"))?;
+        let backbone = Transformer::qwen(
+            Config::read(config.get("backbone_config")?)?,
+            "backbone_model",
+        );
+        let depth = generate::depth_model()?;
+        let mapped = native::checkpoint::Weights::open_files(
+            &dir,
+            [
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ],
+        )?;
+        let weights = Weights::from_mapped(mapped, metal)?;
+        let audio = dir.join("audio_tokenizer");
+        let codec = Qwen3TTSTokenizer::from_weights(
+            json::read(audio.join("config.json"))?,
+            Weights::from_mapped(
+                native::checkpoint::Weights::open_files(&audio, ["model.safetensors"])?,
+                metal,
+            )?,
+        )?;
+        let tokenizer = Tokenizer::load(&dir.join("tokenizer.json"))?;
+        Ok(Self {
+            weights,
+            metal,
+            tokenizer,
+            codec,
+            backbone,
+            depth,
+        })
+    }
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+    pub fn codec(&self) -> &Qwen3TTSTokenizer {
+        &self.codec
+    }
+    pub fn backend(&self) -> Backend {
+        if self.metal {
+            Backend::Metal
+        } else {
+            Backend::Cpu
+        }
+    }
+    pub fn reference(&self, audio: &Audio, transcript: &str) -> Result<Reference> {
+        if transcript.trim().is_empty()
+            || audio.samples.is_empty()
+            || audio.sample_rate == 0
+            || audio.samples.iter().any(|v| !v.is_finite())
+            || audio.samples.len() as f64 / audio.sample_rate as f64 > 163.8
+        {
+            return Err(invalid("invalid reference audio or transcript"));
+        }
+        Ok(Reference {
+            codes: self.codec.encode(audio)?,
+            transcript: transcript.trim().into(),
+        })
+    }
+    /// Emit each complete 80 ms frame before the next backbone step. Returning
+    /// an error from the callback cancels generation and drops all request state.
+    pub fn stream(
+        &self,
+        r: &Request,
+        g: &Generation,
+        mut emit: impl FnMut(&Frame, &[f32]) -> Result<()>,
+    ) -> Result<()> {
+        self.stream_chunks(r, g, 1, |frames, pcm| emit(&frames[0], pcm))
+    }
+    /// Decode a fixed number of new frames per chunk. Flush an incomplete
+    /// chunk on EOS or at the context limit, including for odd-length speech.
+    pub fn stream_chunks(
+        &self,
+        r: &Request,
+        g: &Generation,
+        chunk_frames: usize,
+        mut emit: impl FnMut(&[Frame], &[f32]) -> Result<()>,
+    ) -> Result<()> {
+        if !(1..=MAX_FRAMES).contains(&chunk_frames) {
+            return Err(invalid("invalid codec chunk length"));
+        }
+        let mut decoder = self.codec.stream();
+        let mut buffer = Vec::with_capacity(chunk_frames);
+        let mut flush = |frames: &[Frame]| -> Result<()> {
+            let codes = AudioCodes::new(frames.len(), 16, frames.as_flattened().to_vec())?;
+            let pcm = decoder.decode(&codes)?;
+            emit(frames, &pcm)
+        };
+        self.generate(std::slice::from_ref(r), g, |_, frame| {
+            buffer.push(*frame);
+            if buffer.len() == chunk_frames {
+                flush(&buffer)?;
+                buffer.clear();
+            }
+            Ok(())
+        })?;
+        if !buffer.is_empty() {
+            flush(&buffer)?;
+        }
+        Ok(())
+    }
+    pub fn codes(&self, requests: &[Request], g: &Generation) -> Result<Vec<AudioCodes>> {
+        if requests.len() > MAX_BATCH {
+            return Err(invalid("batch exceeds 128 texts"));
+        }
+        let mut out = vec![AudioCodes::new(0, 16, vec![])?; requests.len()];
+        self.generate(requests, g, |i, frame| {
+            out[i].frames += 1;
+            out[i].data.extend_from_slice(frame);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    pub fn batch(&self, requests: &[Request], g: &Generation) -> Result<Vec<Audio>> {
+        self.codes(requests, g)?
+            .iter()
+            .map(|c| {
+                if c.frames == 0 {
+                    Ok(Audio {
+                        samples: vec![],
+                        sample_rate: RATE,
+                    })
+                } else {
+                    self.codec.decode(c)
+                }
+            })
+            .collect()
+    }
+    pub fn synthesize(&self, r: &Request, g: &Generation) -> Result<Audio> {
+        let mut samples = vec![];
+        self.stream(r, g, |_, pcm| {
+            samples.extend_from_slice(pcm);
+            Ok(())
+        })?;
+        Audio::new(samples, RATE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn speaker_and_instruction_boundaries() {
+        let mut r = Request::new("(laugh) Hello.");
+        r.instruction = " Be gentle. ".into();
+        assert_eq!(
+            r.segment(&r.text, true),
+            "[S0]<ins_bos>Be gentle.<ins_eos>(laugh) Hello."
+        );
+        r.speaker = "[S3]".into();
+        assert_eq!(r.segment("[笑] 你好。", false), "[S3][笑] 你好。");
+        r.speaker.clear();
+        assert_eq!(r.segment("Hi", false), "Hi");
+    }
+    #[test]
+    fn invalid_settings_and_reference() {
+        let mut r = Request::new("Hello");
+        let mut g = Generation {
+            cfg_scale: 4.,
+            ..Default::default()
+        };
+        assert!(r.validate(&g).is_err());
+        r.instruction = "speak softly".into();
+        assert!(r.validate(&g).is_ok());
+        g.cfg_scale = 0.;
+        assert!(r.validate(&g).is_ok());
+        for value in [f32::NAN, -1., f32::INFINITY] {
+            g.cfg_scale = value;
+            assert!(r.validate(&g).is_err());
+        }
+        g.cfg_scale = 1.;
+        g.dual_cfg = Some((2., 3.));
+        assert!(r.validate(&g).is_err());
+        r.reference = Some(Reference {
+            transcript: "Quiet, please.".into(),
+            codes: AudioCodes::new(1, 16, vec![0; 16]).unwrap(),
+        });
+        assert!(r.validate(&g).is_ok());
+        r.reference.as_mut().unwrap().codes.data[3] = 2050;
+        assert!(r.validate(&g).is_err());
+    }
+    #[test]
+    fn explicit_penalty_is_merged_once() {
+        let g = Generation::default().with_penalty_processor(1.1).unwrap();
+        assert_eq!(g.backbone.repetition_penalty, 1.1);
+        assert!(g.with_penalty_processor(1.2).is_err());
+        let mut g = Generation::default();
+        g.backbone.repetition_penalty = 1.;
+        assert_eq!(
+            g.with_penalty_processor(1.2)
+                .unwrap()
+                .backbone
+                .repetition_penalty,
+            1.2
+        );
+    }
+    #[test]
+    fn pinned_codec_matches_qwen() {
+        for &(name, sha) in qwen3_tts::releases::TOKENIZER.files {
+            assert!(
+                releases::BREEZE
+                    .files
+                    .contains(&(format!("audio_tokenizer/{name}").as_str(), sha))
+            );
+        }
+        assert!(releases::resolve("models/example".as_ref(), Some("main"), true).is_err());
+    }
+    #[cfg(not(feature = "metal"))]
+    #[test]
+    fn metal_request_fails_before_checkpoint_access() {
+        let err = Breeze::load(&Options {
+            backend: Backend::Metal,
+            local_files_only: true,
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("metal"));
+    }
+}

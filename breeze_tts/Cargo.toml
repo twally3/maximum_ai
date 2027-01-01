@@ -1,0 +1,16 @@
+[package]
+name = "breeze_tts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Breeze TTS 2 bilingual speech synthesis and streaming"
+
+[features]
+default = ["metal"]
+metal = ["native/metal", "qwen3_tts/metal"]
+
+[dependencies]
+checkpoints.workspace = true
+native.workspace = true
+qwen3_tts.workspace = true

@@ -6,7 +6,7 @@ mod sha256;
 mod verify;
 
 use native::{Result, invalid, json::Value};
-pub use sha256::sha256_file;
+pub use sha256::{sha256_file, sha256_reader};
 use std::{
     fs,
     path::{Path, PathBuf},

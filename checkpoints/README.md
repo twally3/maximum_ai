@@ -12,6 +12,7 @@ Run the model CLI from the workspace root. A first run downloads model data and 
 | [MOSS-SoundEffect](../moss_sfx/README.md) | v2 Q8_0 or BF16 GGUF | [Sound effects](../moss_sfx/src/releases.rs) |
 | [YuE2](../yue2/README.md) | YuE2-3B and YuE2-Vae | [Transformer and decoder](../yue2/src/releases.rs) |
 | [SheetSage2](../sheetsage2/README.md) | SheetSage2 and MERT-v2-FullSong | [Adapter and parent](../sheetsage2/src/releases.rs) |
+| [Breeze TTS 2](../breeze_tts/README.md) | Breeze TTS 2 and its bundled Qwen3 audio tokenizer | [Pinned files](../breeze_tts/src/releases.rs) |
 | [Qwen3-TTS](../qwen3_tts/README.md) | Base, CustomVoice, VoiceDesign and Tokenizer-12Hz | [Speech models and tokenizer](../qwen3_tts/src/releases.rs) |
 | [Qwen Image 2.1](../qwen_image/README.md) | Turbo (default) or base Diffusers pipeline | [Component releases](../qwen_image/src/releases.rs) |
 | [MiniMax H3](../minimax_h3/README.md) | Shared Qwen3-VL and VAEs, base or reference transformer, optional LightX2V Turbo or PDD | [H3 and adapters](../minimax_h3/src/releases.rs) |
@@ -38,6 +39,7 @@ Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag a
 | MiniMax H3 | Pipeline | `--model` | `--revision` (pinned commit only) |
 | Nemotron and Parakeet | Speech recognizer | `--model` | `--revision` |
 | Qwen Image 2.1 | Pipeline | `--model` | `--revision` (pinned commit only) |
+| Breeze TTS 2 | Complete release | `--model` | `--revision` (pinned commit only) |
 | Qwen3-TTS | Speech model | `--model` | `--revision` |
 | Qwen3-TTS | Speech tokenizer | `--tokenizer` | `--tokenizer-revision` |
 | YuE2 | Transformer | `--model` | `--revision` |

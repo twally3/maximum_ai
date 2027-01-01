@@ -9,6 +9,7 @@ Run AI models locally on macOS with Rust. The workspace uses the Rust standard l
 | [MOSS-SoundEffect v2](moss_sfx/README.md) | Generate 48 kHz mono sound effects from one or more prompts. |
 | [YuE2](yue2/README.md) | Generate a song, edit a score, [cover a recording](yue2/README.md#cover-a-recording) or decode saved latents. |
 | [SheetSage2](sheetsage2/README.md) | Transcribe audio to ABC, MIDI and timed annotations. |
+| [Breeze TTS 2](breeze_tts/README.md) | Design, clone and direct voices in English and Chinese. Stream PCM or synthesize batches over HTTP. |
 | [Qwen3-TTS](qwen3_tts/README.md) | Generate or stream speech, clone a voice and encode or decode speech tokens. |
 | [Qwen Image 2.1](qwen_image/README.md) | Generate RGBA PNGs and edit up to ten ordered references with base or Turbo. |
 | [MiniMax H3](minimax_h3/README.md) | Generate video with stereo audio from text, endpoints or ordered references. Supports LightX2V Turbo and Alibaba PAI PDD. |
@@ -29,6 +30,7 @@ cargo run --release -p htdemucs -- --help
 cargo run --release -p moss_sfx -- --help
 cargo run --release -p yue2 -- --help
 cargo run --release -p sheetsage2 -- --help
+cargo run --release -p breeze_tts -- --help
 cargo run --release -p qwen3_tts -- --help
 cargo run --release -p qwen_image -- --help
 cargo run --release -p minimax_h3 -- --help
@@ -64,6 +66,15 @@ cargo run --release -p qwen3_tts -- custom-voice --speaker Ryan --text "Welcome 
 ```
 
 Listen to `outputs/speech/audio.wav`. See [Qwen3-TTS](qwen3_tts/README.md) for voice design, cloning, playback and codec examples.
+
+For bilingual speech with [Breeze TTS 2](breeze_tts/README.md), try
+
+```sh
+cargo run --release --locked -p breeze_tts -- generate --fast-all \
+  --text "Good morning. Welcome to the show." --output outputs/hello.wav
+```
+
+BreezeBlue restricts the weights and self-hosted outputs to research and non-commercial use.
 
 ### Generate an image
 
@@ -118,7 +129,7 @@ Run the standard tests without model weights or network access.
 cargo test --offline --locked --workspace --all-targets
 ```
 
-The full suite also exercises Metal, Core Audio and inference. It needs the [ACE Music checkpoints and audio components](ace_music/README.md#checkpoints), both [HTDemucs checkpoints](htdemucs/README.md#checkpoints-and-license), the [MOSS checkpoints and replay fixture](moss_sfx/README.md#tests), the four [YuE2 and SheetSage2 checkpoints](BASELINE.md#reproduce), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the two [Qwen Image pipelines](qwen_image/README.md#checkpoints-and-runtime), both [H3 partitions and all eight adapters](minimax_h3/README.md#checkpoints), the [Nemotron GGUF](nemotron/README.md#checkpoint), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The Qwen Image benchmarks include slow 2K workloads. To skip those, append `--skip benchmark_dit_block --skip benchmark_attention_2k --skip full_resolution`. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
+The full suite also exercises Metal, Core Audio and inference. It needs the [ACE Music checkpoints and audio components](ace_music/README.md#checkpoints), both [HTDemucs checkpoints](htdemucs/README.md#checkpoints-and-license), the [MOSS checkpoints and replay fixture](moss_sfx/README.md#tests), the four [YuE2 and SheetSage2 checkpoints](BASELINE.md#reproduce), the [Breeze TTS 2 release](breeze_tts/README.md#build-and-checkpoints), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the two [Qwen Image pipelines](qwen_image/README.md#checkpoints-and-runtime), both [H3 partitions and all eight adapters](minimax_h3/README.md#checkpoints), the [Nemotron GGUF](nemotron/README.md#checkpoint), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The Qwen Image benchmarks include slow 2K workloads. To skip those, append `--skip benchmark_dit_block --skip benchmark_attention_2k --skip full_resolution`. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
 
 ```sh
 cargo test --offline --locked --release --workspace --all-targets -- --include-ignored --test-threads=1

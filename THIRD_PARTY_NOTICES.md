@@ -79,6 +79,22 @@ Python packages. No weights are bundled. For the terms that apply to the
 [SheetSage2 license](https://huggingface.co/m-a-p/SheetSage2/blob/fc5537d158e6045d5f45b3410c831fce638ca4c1/LICENSE)
 and [MERT-v2-FullSong license](https://huggingface.co/m-a-p/MERT-v2-FullSong/blob/ef3b0e441d17b9f6ecd3b031d8d6d2d8f25fc683/LICENSE).
 
+## Breeze TTS 2
+
+The [Rust port](breeze_tts/README.md) follows
+[BreezeBlue's inference implementation](https://github.com/breezeblue-ai/breeze-tts/tree/a43d19e718b322e1cb3b2aa66f6d37d7945f4b21),
+including the Transformers adaptation by Sesame and the Hugging Face team
+(Copyright 2025), under the [Apache License 2.0](LICENSE). It uses the
+workspace's Apache-2.0 Qwen3-TTS codec with the bundled tokenizer weights.
+
+Breeze TTS 2 is licensed under the BreezeBlue Research and Non-Commercial
+License Agreement. Copyright (c) 2026 RESONIA, INC. All Rights Reserved.
+
+The separately downloaded [model license](https://huggingface.co/BreezeBlue/Breeze-TTS-2/blob/3e28c5151381a722f1d8661b4118c298caa77aa4/LICENSE)
+covers the checkpoint, derived models and self-hosted outputs. This repository
+includes no model weights. The short numerical inference fixtures are
+benchmark results from Breeze TTS 2.
+
 ## Qwen3-TTS
 
 The [Qwen3-TTS crate](qwen3_tts/README.md) incorporates the Apache-2.0

@@ -1,5 +1,5 @@
 [workspace]
-members = ["ace_music", "checkpoints", "htdemucs", "minimax_h3", "moss_sfx", "native", "nemotron", "parakeet", "qwen3_tts", "qwen_image", "sheetsage2", "yue2"]
+members = ["ace_music", "breeze_tts", "checkpoints", "htdemucs", "minimax_h3", "moss_sfx", "native", "nemotron", "parakeet", "qwen3_tts", "qwen_image", "sheetsage2", "yue2"]
 resolver = "3"
 
 [workspace.package]
@@ -9,6 +9,7 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+qwen3_tts = { path = "qwen3_tts", default-features = false }
 checkpoints = { path = "checkpoints" }
 native = { path = "native", default-features = false }
 htdemucs = { path = "htdemucs", default-features = false }
