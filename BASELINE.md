@@ -1573,3 +1573,79 @@ HTDEMUCS_FIXTURES="$fix" cargo test --release --offline --locked -p htdemucs \
 Add `--no-default-features` before `--lib` for a CPU-only Rust comparison.
 For each track the regression test limits mean square error to 0.001 times
 reference mean square plus 1e−10 to accommodate near-silent signals.
+
+## MOSS-SoundEffect v2
+
+The [standalone generator](moss_sfx/README.md) and
+[audio.cpp](https://github.com/0xShug0/audio.cpp/tree/b677fc9b75177cc4cafb23a0912c0668f74039ee/src/models/moss_soundeffect)
+ran in release mode on an Apple M3 Max with 48 GB of unified memory. Both
+used Metal, the same [pinned GGUF files](moss_sfx/src/releases.rs) and the
+full 30-second latent window. Each measurement includes process startup,
+model loading and mono 48 kHz float WAV output. Rust also verified all
+checkpoint bytes. The downloads were complete and the Metal shader caches
+were warm. The processes ran separately. These are single measurements
+per cell, so short runs are sensitive to startup variation.
+
+| Effect | Clip (s) | Steps | CFG | Shift | Rust Q8 (s) | C++ Q8 (s) | Rust BF16 (s) | C++ BF16 (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| click | 0.1 | 1 | 1 | 5 | 1.72 | 2.47 | 2.27 | 4.28 |
+| rain | 1 | 2 | 4 | 5 | 2.91 | 3.76 | 3.51 | 5.81 |
+| wind | 3 | 4 | 1 | 2.5 | 3.07 | 4.28 | 3.65 | 6.43 |
+| glass | 5 | 8 | 4 | 5 | 8.34 | 10.36 | 8.94 | 11.93 |
+| surf | 10 | 12 | 3 | 4 | 11.40 | 13.93 | 11.84 | 15.96 |
+| train | 15 | 6 | 1 | 5 | 4.33 | 4.78 | 4.94 | 6.83 |
+| storm | 30 | 4 | 6 | 7 | 5.63 | 6.81 | 6.16 | 8.33 |
+| birds | 2.5 | 32 | 4 | 5 | 27.33 | 33.72 | 27.82 | 34.22 |
+| default | 10 | 100 | 4 | 5 | 82.78 | 101.26 | 83.22 | 105.36 |
+
+| Format | Total Rust (s) | Total audio.cpp (s) | End-to-end speedup | Generation speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Q8_0 | 147.52 | 181.37 | 1.10–1.44× | 1.15–1.45× |
+| BF16 | 152.34 | 199.14 | 1.23–1.89× | 1.14–1.49× |
+
+Speedup is audio.cpp time divided by Rust time. Generation uses each CLI's
+`session.wall_ms` and excludes startup and file output. All 36 WAV files
+had the expected sample rate, channel count and length, with finite,
+nonzero output. The benchmarks used single prompts. The train prompt was
+in Chinese. Glass and storm used nonempty negative prompts. Guidance of 1
+skips the negative pass. The default case is a creek with seed 0.
+
+Rust caches projected text keys and values across steps. It accounts for
+repeated padding with one weighted attention entry. An empty negative
+prompt therefore needs only one precomputed cross-attention result per
+layer. Metal fuses conversion to half precision into GELU and layer
+normalization and reuses temporary buffers. The DAC processes overlapping
+tiles and only decodes frames that can affect the requested clip.
+
+### MOSS quality checks
+
+The original [OpenMOSS pipeline](https://github.com/OpenMOSS/MOSS-TTS/tree/4cf2dab88fc8711aef93089b3b75c0ae07373e47/moss_soundeffect_v2)
+and [original weights](https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0/tree/e35df4d82fbe87fcd5d14e5d100e349c0c3c076d)
+provided the reference. The two-step PyTorch CPU rain fixture matched
+all 22 text token IDs and all 192,000 noise values. Cosine similarities
+for the Metal implementation were
+
+| Format | Text context | Final latent | DAC on common latent | End-to-end waveform |
+| --- | ---: | ---: | ---: | ---: |
+| Q8_0 | 0.999453 | 0.996491 | 1.000000 | 0.984789 |
+| BF16 | 0.999756 | 0.996454 | 1.000000 | 0.985749 |
+
+A second comparison ran the original diffusion model using PyTorch MPS
+BF16 autocast, with CPU text encoding and FP32 DAC decoding. It used the
+same noise, duration, guidance and seed as Rust. The table shows raw
+waveform cosine and magnitude STFT cosine without time alignment, gain
+adjustment or silence removal.
+
+| Effect | Q8 waveform | Q8 STFT | BF16 waveform | BF16 STFT |
+| --- | ---: | ---: | ---: | ---: |
+| rain | 0.99578 | 0.99699 | 0.99748 | 0.99838 |
+| glass | 0.94537 | 0.97389 | 0.96318 | 0.98206 |
+| birds | 0.99366 | 0.99619 | 0.99821 | 0.99893 |
+| default | 0.99640 | 0.99830 | 0.99949 | 0.99972 |
+
+The largest difference was the glass transient. Mixed precision and
+quantization change the diffusion trajectory. These comparisons measure
+signal similarity on specific prompts. They do not demonstrate bitwise
+identity, listener preference or equivalence to the CUDA backend.
+The [validation instructions](moss_sfx/VALIDATION.md) include all prompts,
+settings, reference adaptations and reproduction commands.

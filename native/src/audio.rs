@@ -221,15 +221,28 @@ pub fn read_stereo(path: &Path, rate: u32, limit: Option<usize>) -> Result<Tenso
 
 /// Store unnormalized floating point samples. No per-stem gain changes.
 pub fn write_float_wav(path: impl AsRef<Path>, audio: &Tensor, rate: u32) -> Result<()> {
-    use std::io::{BufWriter, Write};
     if audio.cols != 2 || audio.rows.checked_mul(2) != Some(audio.data.len()) || !audio.finite() {
         return Err(invalid("Expected finite stereo samples"));
     }
+    write_f32(path, &audio.data, rate, 2)
+}
+
+/// Write mono PCM without clipping or changing its gain.
+pub fn write_mono_float_wav(path: impl AsRef<Path>, samples: &[f32], rate: u32) -> Result<()> {
+    if samples.is_empty() || !samples.iter().all(|v| v.is_finite()) {
+        return Err(invalid("Expected finite mono samples"));
+    }
+    write_f32(path, samples, rate, 1)
+}
+
+fn write_f32(path: impl AsRef<Path>, samples: &[f32], rate: u32, channels: u16) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    let align = channels * 4;
     let byte_rate = rate
-        .checked_mul(8)
+        .checked_mul(u32::from(align))
         .filter(|&r| r > 0)
         .ok_or_else(|| invalid("Invalid WAV sample rate"))?;
-    let bytes = u32::try_from(audio.data.len() * 4)?;
+    let bytes = u32::try_from(std::mem::size_of_val(samples))?;
     let size = bytes
         .checked_add(36)
         .ok_or_else(|| invalid("WAV too large"))?;
@@ -254,12 +267,14 @@ pub fn write_float_wav(path: impl AsRef<Path>, audio: &Tensor, rate: u32) -> Res
         let mut f = BufWriter::new(file);
         f.write_all(b"RIFF")?;
         f.write_all(&size.to_le_bytes())?;
-        f.write_all(b"WAVEfmt \x10\0\0\0\x03\0\x02\0")?;
+        f.write_all(b"WAVEfmt \x10\0\0\0\x03\0")?;
+        f.write_all(&channels.to_le_bytes())?;
         f.write_all(&rate.to_le_bytes())?;
         f.write_all(&byte_rate.to_le_bytes())?;
-        f.write_all(b"\x08\0\x20\0data")?;
+        f.write_all(&align.to_le_bytes())?;
+        f.write_all(b"\x20\0data")?;
         f.write_all(&bytes.to_le_bytes())?;
-        for &v in &audio.data {
+        for &v in samples {
             f.write_all(&v.to_le_bytes())?;
         }
         f.flush()?;

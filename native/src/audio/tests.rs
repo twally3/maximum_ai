@@ -128,3 +128,19 @@ fn polyphase_decodes_source_channels_and_limits_duration() -> Result<()> {
     assert_eq!(stereo.data, [0.25, -0.5].repeat(48001));
     Ok(())
 }
+
+#[test]
+fn mono_float_header_and_samples() -> Result<()> {
+    let dir = TestDir::new();
+    let path = dir.0.join("effect.wav");
+    assert!(write_mono_float_wav(&path, &[f32::NAN], 48000).is_err());
+    assert!(!path.exists());
+    write_mono_float_wav(&path, &[-1.25, 0.75], 48000)?;
+    let b = std::fs::read(path)?;
+    assert_eq!(&b[20..24], &[3, 0, 1, 0]);
+    assert_eq!(&b[28..32], &192000u32.to_le_bytes());
+    assert_eq!(&b[32..36], &[4, 0, 32, 0]);
+    assert_eq!(&b[44..48], &(-1.25f32).to_le_bytes());
+    assert_eq!(&b[48..], &0.75f32.to_le_bytes());
+    Ok(())
+}

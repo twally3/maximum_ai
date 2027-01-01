@@ -7,13 +7,17 @@ Shared macOS operations for the [maximum_ai workspace](../README.md). This libra
 | [tensor](src/tensor.rs) | Row-major FP32 tensors, BF16 rounding, activations, matrix multiplication and tiled attention |
 | [runtime](src/runtime.rs) | Per-model backend and attention settings |
 | [checkpoint](src/checkpoint.rs) | Memory-mapped safetensors, shard lists, tensor shapes and FP32, FP16 and BF16 data |
-| [gguf](src/gguf.rs) | GGUF metadata and tensors with optional packed Q8_0 retention |
+| [gguf](src/gguf.rs) | GGUF metadata, embedded bytes, incremental tensor loading and optional packed Q8_0 retention |
 | [wav](src/wav.rs) | Strict 16 kHz mono PCM16 and float32 WAV input for speech recognizers |
 | [audio](src/audio.rs) | Core Audio decoding, mono and interleaved stereo resampling, and FLAC and AAC/M4A output |
 | [icu](src/icu.rs) | NFC normalization and regular expression matching for YuE2, Qwen3-TTS, Qwen Image and MiniMax H3 |
 | [json](src/json.rs) | Parsing, validation and serialization of JSON data |
 
 `audio::read_mono` and `audio::read_stereo` use Core Audio for rate conversion. ACE Music opts into `audio::read_stereo_polyphase` for source-rate decoding followed by [SciPy-compatible stereo resampling](src/audio/polyphase.rs). The filter runs only when the rates differ. HTDemucs uses the same filter. Use `audio::resample_stereo_polyphase` on stereo tensors and `audio::write_float_wav` for stereo float WAV files without gain or clipping.
+
+For mono output, `audio::write_mono_float_wav` writes a slice of finite samples without gain changes. Both float WAV writers use a temporary file and rename the completed output.
+
+`gguf::Gguf::visit` validates the metadata and tensor extents and passes each packed tensor to a callback. Use `gguf::decode` for FP32 host data or upload the packed bytes directly. The metadata parser stores U8 arrays above one million elements in `Value::Bytes`, with a 64 MiB limit. [MOSS](../moss_sfx/README.md) uses this for its embedded tokenizer.
 
 Use [checkpoints](../checkpoints/README.md) to resolve and verify a snapshot before you call `Weights::open`. The loader maps the files in the verified directory. A weight view keeps its mapping alive.
 

@@ -14,6 +14,8 @@ pub enum Value {
     Bool(bool),
     String(String),
     Array(Vec<Value>),
+    /// Packed U8 metadata larger than the one-million element array limit.
+    Bytes(Vec<u8>),
 }
 impl Value {
     pub fn integer(&self) -> Result<usize> {
@@ -94,6 +96,11 @@ fn value(r: &mut impl Read, t: u32, depth: usize) -> Result<Value> {
         9 => {
             let kind = u32le(r)?;
             let n = u64le(r)?;
+            if kind == 0 && n > 1_000_000 && n <= 64 * 1024 * 1024 {
+                let mut raw = vec![0; n as usize];
+                r.read_exact(&mut raw)?;
+                return Ok(Value::Bytes(raw));
+            }
             if n > 1_000_000 {
                 return Err(invalid("GGUF metadata array exceeds limit"));
             }
@@ -119,6 +126,36 @@ impl Gguf {
         check: impl FnOnce(&Self) -> Result<()>,
         keep_q8: impl Fn(&str) -> bool,
     ) -> Result<Self> {
+        let mut tensors = HashMap::new();
+        let mut result = Self::visit(path, check, |name, dims, kind, raw| {
+            let data = decode(kind, &raw)?;
+            if data.iter().any(|v| !v.is_finite()) {
+                return Err(invalid(format!("non-finite weights in {name}")));
+            }
+            let q8 = (kind == 8 && keep_q8(&name)).then_some(raw);
+            tensors.insert(
+                name,
+                Tensor {
+                    dims,
+                    kind,
+                    q8,
+                    data,
+                },
+            );
+            Ok(())
+        })?;
+        result.tensors = tensors;
+        Ok(result)
+    }
+
+    /// Visit validated tensor extents without first expanding the whole file to FP32.
+    /// The returned directory contains metadata only.
+    pub fn visit(
+        path: &Path,
+        check: impl FnOnce(&Self) -> Result<()>,
+        mut consume: impl FnMut(String, Vec<usize>, u32, Vec<u8>) -> Result<()>,
+    ) -> Result<Self> {
+        let mut names = std::collections::HashSet::new();
         let mut r = BufReader::new(File::open(path)?);
         if bytes::<4>(&mut r)? != *b"GGUF" {
             return Err(invalid("model is not a GGUF file"));
@@ -140,7 +177,7 @@ impl Gguf {
                 return Err(invalid("duplicate GGUF metadata key"));
             }
         }
-        let mut model = Self {
+        let model = Self {
             meta,
             tensors: HashMap::new(),
         };
@@ -214,50 +251,10 @@ impl Gguf {
             r.seek(SeekFrom::Start(start))?;
             let mut raw = vec![0; len];
             r.read_exact(&mut raw)?;
-            let mut data = Vec::with_capacity(n);
-            match info.kind {
-                0 => {
-                    for b in raw.as_chunks::<4>().0 {
-                        data.push(f32::from_le_bytes(*b));
-                    }
-                }
-                1 => {
-                    for b in raw.as_chunks::<2>().0 {
-                        data.push(half_to_float(u16::from_le_bytes(*b)));
-                    }
-                }
-                30 => {
-                    for b in raw.as_chunks::<2>().0 {
-                        data.push(f32::from_bits((u16::from_le_bytes(*b) as u32) << 16));
-                    }
-                }
-                8 => {
-                    for b in raw.as_chunks::<34>().0 {
-                        let scale = half_to_float(u16::from_le_bytes([b[0], b[1]]));
-                        data.extend(b[2..].iter().map(|x| (*x as i8 as f32) * scale));
-                    }
-                }
-                _ => unreachable!(),
-            }
-            if data.iter().any(|v| !v.is_finite()) {
-                return Err(invalid(format!("non-finite weights in {}", info.name)));
-            }
-            let q8 = (info.kind == 8 && keep_q8(&info.name)).then_some(raw);
-            if model
-                .tensors
-                .insert(
-                    info.name,
-                    Tensor {
-                        dims: info.dims,
-                        kind: info.kind,
-                        q8,
-                        data,
-                    },
-                )
-                .is_some()
-            {
+            if !names.insert(info.name.clone()) {
                 return Err(invalid("duplicate GGUF tensor name"));
             }
+            consume(info.name, info.dims, info.kind, raw)?;
         }
         Ok(model)
     }
@@ -287,6 +284,48 @@ impl Gguf {
     }
 }
 
+/// Expand the floating point formats and Q8_0 blocks accepted by the reader.
+pub fn decode(kind: u32, raw: &[u8]) -> Result<Vec<f32>> {
+    let (bytes, items) = match kind {
+        0 => (4, 1),
+        1 | 30 => (2, 1),
+        8 => (34, 32),
+        _ => return Err(invalid("unsupported GGUF type")),
+    };
+    if !raw.len().is_multiple_of(bytes) {
+        return Err(invalid("truncated GGUF data"));
+    }
+    let mut data = Vec::with_capacity(raw.len() / bytes * items);
+    match kind {
+        0 => data.extend(
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b)),
+        ),
+        1 => data.extend(
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| half_to_float(u16::from_le_bytes(b))),
+        ),
+        30 => data.extend(
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| f32::from_bits((u16::from_le_bytes(b) as u32) << 16)),
+        ),
+        8 => {
+            for b in raw.as_chunks::<34>().0 {
+                let scale = half_to_float(u16::from_le_bytes([b[0], b[1]]));
+                data.extend(b[2..].iter().map(|x| (*x as i8 as f32) * scale));
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +335,21 @@ mod tests {
     fn string_field(bytes: &mut Vec<u8>, text: &str) {
         bytes.extend((text.len() as u64).to_le_bytes());
         bytes.extend(text.as_bytes());
+    }
+
+    #[test]
+    fn packed_metadata_is_bounded_and_requires_complete_data() -> Result<()> {
+        let mut raw = 0u32.to_le_bytes().to_vec();
+        raw.extend(1_000_001u64.to_le_bytes());
+        raw.resize(12 + 1_000_001, 37);
+        assert!(matches!(value(&mut &raw[..],9,0)?,Value::Bytes(data) if data==raw[12..]));
+        raw.pop();
+        assert!(value(&mut &raw[..], 9, 0).is_err());
+        raw[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(value(&mut &raw[..], 9, 0).is_err());
+        assert!(decode(8, &[0; 33]).is_err());
+        assert_eq!(decode(30, &[0x80, 0x3f])?, [1.0]);
+        Ok(())
     }
 
     #[test]

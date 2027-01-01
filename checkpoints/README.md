@@ -9,6 +9,7 @@ Run the model CLI from the workspace root. A first run downloads model data and 
 | Project | Checkpoints | Release definitions |
 | --- | --- | --- |
 | [ACE Music](../ace_music/README.md) | v1 Flash, 4-bit LM by default, BF16 DiT, FP16 decoder, optional DSpark, MS2, audio tokenizer and Hissyfilter | [Flash components](../ace_music/src/releases.rs) |
+| [MOSS-SoundEffect](../moss_sfx/README.md) | v2 Q8_0 or BF16 GGUF | [Sound effects](../moss_sfx/src/releases.rs) |
 | [YuE2](../yue2/README.md) | YuE2-3B and YuE2-Vae | [Transformer and decoder](../yue2/src/releases.rs) |
 | [SheetSage2](../sheetsage2/README.md) | SheetSage2 and MERT-v2-FullSong | [Adapter and parent](../sheetsage2/src/releases.rs) |
 | [Qwen3-TTS](../qwen3_tts/README.md) | Base, CustomVoice, VoiceDesign and Tokenizer-12Hz | [Speech models and tokenizer](../qwen3_tts/src/releases.rs) |
@@ -75,6 +76,16 @@ For an alternate Hub revision, the resolver can use the supplied weight manifest
 - A `files` object maps each weight filename to a record with `bytes` and `sha256`. Include exactly the files referenced by `model.safetensors.index.json` for sharded weights.
 
 If verification fails, check the selected revision and the file named in the error. Restore the file from the intended release. Recomputing the expected hash from a suspect file defeats the check.
+
+## Parallel verification
+
+For large cached files, `PinnedFiles::file_with_parts` checks the file length
+and every byte against the SHA-256 digests of contiguous ranges. The caller
+must pin the lengths and digests at build time. Derive them only from a release
+that passed the whole-file SHA-256 check. Divide the file length by the number
+of ranges and round up. The last range contains all remaining bytes. A new
+download always uses the whole-file release digest. [MOSS](../moss_sfx/src/releases.rs)
+uses 16 ranges for each file.
 
 ## Rust API
 

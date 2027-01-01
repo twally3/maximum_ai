@@ -8,7 +8,10 @@ unsafe extern "C" {
     fn CC_SHA256_Final(digest: *mut u8, context: *mut u32) -> i32;
 }
 pub fn sha256_file(path: impl AsRef<Path>) -> Result<String> {
-    let mut file = File::open(path)?;
+    sha256_reader(File::open(path)?)
+}
+
+pub(crate) fn sha256_reader(mut file: impl Read) -> Result<String> {
     let mut context = [0u32; 28];
     if unsafe { CC_SHA256_Init(context.as_mut_ptr()) } != 1 {
         return Err(invalid("Could not initialize SHA-256"));

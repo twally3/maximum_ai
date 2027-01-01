@@ -231,6 +231,55 @@ impl PinnedFiles<'_> {
         Ok(path)
     }
 
+    /// Verify a large cached release in parallel against independently pinned
+    /// contiguous SHA-256 ranges. The final range can be shorter. A fresh
+    /// download must still pass the whole-file digest from the release spec.
+    pub fn file_with_parts(&self, name: &str, bytes: u64, parts: &[&str]) -> Result<PathBuf> {
+        use std::io::{Read, Seek, SeekFrom};
+        let (path, _) = self.source(name)?;
+        if bytes == 0 || parts.is_empty() || parts.len() > 64 {
+            return Err(invalid(format!("Invalid pinned size or ranges for {name}")));
+        }
+        let stride = bytes.div_ceil(parts.len() as u64);
+        if bytes.div_ceil(stride) != parts.len() as u64 {
+            return Err(invalid("Empty checkpoint range"));
+        }
+        if !path.try_exists()? {
+            return self.file(name);
+        }
+        let meta = path.metadata()?;
+        if !meta.is_file() || meta.len() != bytes {
+            return Err(invalid(format!("Unexpected size for {name}")));
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let mut jobs = Vec::new();
+            let path = &path;
+            for (index, &expected) in parts.iter().enumerate() {
+                jobs.push(std::thread::Builder::new().spawn_scoped(
+                    scope,
+                    move || -> Result<()> {
+                        let mut file = fs::File::open(path)?;
+                        let start = index as u64 * stride;
+                        file.seek(SeekFrom::Start(start))?;
+                        let hash = crate::sha256::sha256_reader(file.take(stride))?;
+                        if hash != expected {
+                            return Err(invalid(format!(
+                                "SHA-256 mismatch for {name} part {index}"
+                            )));
+                        }
+                        Ok(())
+                    },
+                )?);
+            }
+            for job in jobs {
+                job.join()
+                    .map_err(|_| invalid("Verification worker failed"))??;
+            }
+            Ok(())
+        })?;
+        Ok(path)
+    }
+
     /// Prefer an existing verified conversion or original. For a missing
     /// shard convert the verified staging file and discard only that file.
     pub fn converted(
@@ -470,6 +519,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn cached_ranges_verify_the_last_short_part_and_check_pins() -> Result<()> {
+        use crate::sha256::sha256_reader;
+        let (_tmp, cache, root) = fixture()?;
+        fs::create_dir(root.join("a"))?;
+        let files = cache.pinned_files(&PARTS, &root)?;
+        let first = sha256_reader(&b"ab"[..])?;
+        let last = sha256_reader(&b"c"[..])?;
+        let parts = [first.as_str(), last.as_str()];
+        let check = || files.file_with_parts(RAW, 3, &parts);
+        assert!(check().is_err());
+        let path = root.join(RAW);
+        fs::write(&path, "abc")?;
+        assert_eq!(check()?, path);
+        assert!(files.file_with_parts(RAW, 3, &[]).is_err());
+        assert!(files.file_with_parts(RAW, 3, &[ABC; 4]).is_err());
+        assert!(files.file_with_parts("../other", 3, &parts).is_err());
+        for contents in ["Abc", "aBc", "abC", "ab", "abcd"] {
+            fs::write(&path, contents)?;
+            assert!(check().is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn selected_files_only_and_no_local_downloads() -> Result<()> {
         let (_tmp, mut cache, root) = fixture()?;

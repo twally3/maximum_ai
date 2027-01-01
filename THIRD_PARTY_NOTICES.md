@@ -30,6 +30,16 @@ The [Meta Demucs project](https://github.com/facebookresearch/demucs) uses the
 [GGUF conversions](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/6cfb9fb92f11caa4c99665eff95f9ed44daad818)
 are downloaded separately. The ACE catalog identifies both as MIT.
 
+## MOSS-SoundEffect v2
+
+The [Rust implementation](moss_sfx/README.md) follows the
+[OpenMOSS inference pipeline](https://github.com/OpenMOSS/MOSS-TTS/tree/4cf2dab88fc8711aef93089b3b75c0ae07373e47/moss_soundeffect_v2)
+and the [audio.cpp GGUF loader and model](https://github.com/0xShug0/audio.cpp/tree/b677fc9b75177cc4cafb23a0912c0668f74039ee/src/models/moss_soundeffect).
+Both projects use the [Apache License 2.0](LICENSE). Copyright 2026 ShugoAI LLC
+for audio.cpp. The [OpenMOSS model card](https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0/tree/e35df4d82fbe87fcd5d14e5d100e349c0c3c076d)
+specifies Apache 2.0. The [GGUF conversions](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/6cfb9fb92f11caa4c99665eff95f9ed44daad818/MOSS-SoundEffect-v2-GGUF)
+are downloaded separately.
+
 ## YuE2
 
 The [YuE2](yue2/README.md) [Rust VAE](yue2/src/vae.rs) and

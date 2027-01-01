@@ -37,6 +37,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "moss_sfx"
+version = "0.1.0"
+dependencies = [
+ "checkpoints",
+ "native",
+]
+
+[[package]]
 name = "native"
 version = "0.1.0"
 
