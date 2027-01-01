@@ -77,6 +77,17 @@ struct Sequence {
     history: Vec<usize>,
     rng: Rng,
 }
+impl Sequence {
+    fn new(index: usize, inputs: Vec<Matrix>, seed: u64) -> Self {
+        Self {
+            index,
+            caches: inputs.iter().map(|_| Cache::new(28)).collect(),
+            inputs,
+            history: vec![],
+            rng: Rng::new(seed.wrapping_add(index as u64)),
+        }
+    }
+}
 fn last(x: &Matrix) -> Matrix {
     x.slice_rows(x.rows() - 1, x.rows())
 }
@@ -102,20 +113,22 @@ impl Breeze {
         }
         text::encode(&self.weights, &ids, self.metal)
     }
-    fn reference_prefix(&self, speaker: &str, reference: &Reference) -> Result<Matrix> {
-        let mut prefix = self.text(&segment(speaker, reference.transcript.trim(), ""))?;
+    fn audio_embeddings(&self, codes: &AudioCodes, append_eos: bool) -> Result<Matrix> {
         let mut audio = Matrix::zeros(0, 2048);
-        for codes in reference
-            .codes
+        for frame in codes
             .data
             .as_chunks::<16>()
             .0
             .iter()
-            .chain(std::iter::once(&[0; 16]))
+            .chain(append_eos.then_some(&[0; 16]))
         {
-            audio.push(self.frame_embedding(codes)?.row(0))?;
+            audio.push(self.frame_embedding(frame)?.row(0))?;
         }
-        prefix.append(&audio.on_device(self.metal))?;
+        Ok(audio.on_device(self.metal))
+    }
+    fn reference_prefix(&self, speaker: &str, reference: &Reference) -> Result<Matrix> {
+        let mut prefix = self.text(&segment(speaker, reference.transcript.trim(), ""))?;
+        prefix.append(&self.audio_embeddings(&reference.codes, true)?)?;
         Ok(prefix)
     }
 
@@ -281,14 +294,54 @@ impl Breeze {
             }
             previous = Some(r);
             let inputs = self.prompt(r, g, &prefix)?;
-            active.push(Sequence {
-                index: i,
-                caches: inputs.iter().map(|_| Cache::new(28)).collect(),
-                inputs,
-                history: vec![],
-                rng: Rng::new(g.seed.wrapping_add(i as u64)),
-            });
+            active.push(Sequence::new(i, inputs, g.seed));
         }
+        self.sample_group(active, g, emit)
+    }
+
+    /// Continue a recording using its transcript and the words in `r.text`.
+    /// Each branch sees one full transcript followed by the recorded frames
+    /// without audio EOS. Only new frames count toward `g.max_new_tokens`.
+    pub fn continue_speech(
+        &self,
+        r: &Request,
+        g: &Generation,
+        options: Continuation,
+    ) -> Result<Audio> {
+        let (full, mut codes) = options.prepare(r, g)?;
+        let retained = codes.frames;
+        let mut inputs = self.prompt(&full, g, &Matrix::zeros(0, 2048))?;
+        if inputs.iter().any(|x| x.rows() + retained > CONTEXT - 2) {
+            return Err(invalid("continuation prompt exceeds 2048-position context"));
+        }
+        let audio = self.audio_embeddings(&codes, false)?;
+        for input in &mut inputs {
+            input.append(&audio)?;
+        }
+        let sequence = Sequence::new(0, inputs, g.seed);
+        self.sample_group(vec![sequence], g, &mut |_, frame| {
+            codes.data.extend_from_slice(frame);
+            codes.frames += 1;
+            Ok(())
+        })?;
+        if codes.frames == retained {
+            return Err(invalid("model returned no continuation"));
+        }
+        // Decode before slicing so the first new samples always have the
+        // same acoustic context, even in an ending-only render.
+        let mut audio = self.codec.decode(&codes)?;
+        if options.omit_reference {
+            audio.samples.drain(..retained * self.codec.upsample_rate);
+        }
+        Ok(audio)
+    }
+
+    fn sample_group(
+        &self,
+        mut active: Vec<Sequence>,
+        g: &Generation,
+        emit: &mut impl FnMut(usize, &Frame) -> Result<()>,
+    ) -> Result<()> {
         let branches = active[0].inputs.len();
         for step in 0..g.max_new_tokens {
             if active.is_empty() {

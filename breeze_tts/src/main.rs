@@ -11,6 +11,8 @@ use std::{
 const HELP: &str = r#"Breeze TTS 2
   breeze_tts download [MODEL]
   breeze_tts [generate|codes] [MODEL] --text TEXT [--output PATH]
+  breeze_tts continue [MODEL] --ref-audio FILE --ref-text TRANSCRIPT --text NEW_WORDS
+                      [--drop-last-frame] [--omit-reference] [--output PATH]
   breeze_tts dialogue [MODEL] --script FILE.json [--output PATH]
   breeze_tts serve [MODEL] [--host 127.0.0.1] [--port 7860]
 
@@ -23,6 +25,8 @@ MODEL defaults to BreezeBlue/Breeze-TTS-2. Also accepts --model PATH under model
   --[no-]fast-all   --[no-]fast-text-encoder   --[no-]fast-backbone-prefill
   --[no-]fast-backbone-decode   --[no-]fast-depth-decoder   --[no-]fast-codec
 Fast switches prewarm native inference stages. Generate writes streaming PCM16 WAV.
+Continue includes the reference by default. --drop-last-frame removes its last
+80 ms codec frame before generation. --omit-reference saves only the new speech.
 Dialogue uses a speakers map (S0..S9, ref_audio and ref_text or ref_text_file)
 and a turns array (speaker, text, optional instruction and cfg_scale).
 Paths in JSON are relative to the script. The frame budget covers the whole script.
@@ -34,6 +38,7 @@ struct Cli {
     options: Options,
     g: Generation,
     fast: FastStages,
+    continuation: Continuation,
     text: String,
     speaker: String,
     instruction: String,
@@ -64,8 +69,14 @@ impl Cli {
             };
             let flag = !arg.starts_with("--no-");
             match arg.replace("--no-fast-", "--fast-").as_str() {
-                "download" | "generate" | "serve" | "codes" | "dialogue" if first => {
+                "download" | "generate" | "serve" | "codes" | "dialogue" | "continue" if first => {
                     cli.command = arg
+                }
+                "--drop-last-frame" if cli.command == "continue" => {
+                    cli.continuation.drop_last_frame = true
+                }
+                "--omit-reference" if cli.command == "continue" => {
+                    cli.continuation.omit_reference = true
                 }
                 "--script" if cli.command == "dialogue" => cli.script = Some(value()?.into()),
                 "--text" | "--speaker" | "--instruction" | "--ref-text" | "--ref-audio"
@@ -134,7 +145,15 @@ impl Cli {
             (None, None) => None,
             _ => return Err(invalid("set both dual guidance weights")),
         };
-        if matches!(cli.command.as_str(), "generate" | "codes") {
+        if cli.command == "continue" {
+            if cli.audio.is_none() || cli.transcript.trim().is_empty() {
+                return Err(invalid("continue requires --ref-audio and --ref-text"));
+            }
+            if cli.g.dual_cfg.is_some() {
+                return Err(invalid("continue does not support dual guidance"));
+            }
+        }
+        if matches!(cli.command.as_str(), "generate" | "codes" | "continue") {
             if cli.g.cfg_scale <= 0. {
                 return Err(invalid("--cfg-scale must be positive"));
             }
@@ -284,6 +303,8 @@ fn main() -> Result<()> {
     let out = c.output.unwrap_or_else(|| {
         if codes {
             "outputs/breeze.json"
+        } else if c.command == "continue" {
+            "outputs/breeze-continuation.wav"
         } else {
             "outputs/breeze.wav"
         }
@@ -292,7 +313,16 @@ fn main() -> Result<()> {
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    if codes {
+    if c.command == "continue" {
+        let start = Instant::now();
+        let audio = model.continue_speech(&r, &c.g, c.continuation)?;
+        audio.write_wav(&out)?;
+        eprintln!(
+            "{:.2} s audio in {:?}",
+            audio.samples.len() as f64 / RATE as f64,
+            start.elapsed()
+        );
+    } else if codes {
         let start = Instant::now();
         let result = model.codes(&[r], &c.g)?;
         let data = json::Value::Array(
@@ -339,9 +369,25 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn continuation_defaults_and_flags() -> Result<()> {
+        let cmd = "continue --ref-audio Cargo.toml --ref-text Hello --text world";
+        let c = parse(cmd)?;
+        assert!(!c.continuation.drop_last_frame && !c.continuation.omit_reference);
+        let c = parse(&format!("{cmd} --drop-last-frame --omit-reference"))?;
+        assert!(c.continuation.drop_last_frame && c.continuation.omit_reference);
+        assert!(parse(&format!("{cmd} --cfg-scale-ref 2 --cfg-scale-ins 3")).is_err());
+        Ok(())
+    }
+    #[test]
     fn rejects_invalid_requests_without_model() {
         for args in [
             "generate",
+            "continue --text hi",
+            "continue --ref-audio Cargo.toml --ref-text hello",
+            "continue --ref-audio Cargo.toml --text world",
+            "continue --ref-text hello --text world",
+            "generate --text hi --omit-reference",
+            "generate --text hi --drop-last-frame",
             "dialogue",
             "dialogue --script lines.json --speaker S0",
             "dialogue --script lines.json --text override",

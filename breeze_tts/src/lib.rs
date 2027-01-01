@@ -146,6 +146,61 @@ pub struct Reference {
     pub transcript: String,
     pub codes: AudioCodes,
 }
+
+/// Controls for [Breeze::continue_speech]. By default the result contains the
+/// entire reference followed by the new speech, decoded together.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Continuation {
+    /// Remove one 80 ms frame before conditioning and decoding.
+    pub drop_last_frame: bool,
+    /// Return only the new samples, keeping the reference as decoder context.
+    pub omit_reference: bool,
+}
+
+impl Continuation {
+    fn prepare(self, r: &Request, g: &Generation) -> Result<(Request, AudioCodes)> {
+        let reference = r
+            .reference
+            .as_ref()
+            .ok_or_else(|| invalid("continuation requires a reference"))?;
+        if g.dual_cfg.is_some() {
+            return Err(invalid("continuation does not support dual guidance"));
+        }
+        r.validate(g)?;
+        let frames = reference.codes.frames - usize::from(self.drop_last_frame);
+        if frames == 0 {
+            return Err(invalid(
+                "dropping the last frame requires at least two reference frames",
+            ));
+        }
+        let left = reference.transcript.trim();
+        let right = r.text.trim();
+        // Insert a word boundary for English, without separating Chinese
+        // characters or adding a space before sentence punctuation.
+        let chinese = |c: char| {
+            matches!(
+                c,
+                '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '、' | '，' | '。' | '！' | '？' | '：' | '；'
+            )
+        };
+        let space = if left.ends_with(chinese)
+            || right.starts_with(chinese)
+            || right.starts_with([',', '.', '!', '?', ':', ';', '’', '\''])
+        {
+            ""
+        } else {
+            " "
+        };
+        let full = Request {
+            text: format!("{left}{space}{right}"),
+            speaker: r.speaker.clone(),
+            instruction: r.instruction.clone(),
+            reference: None,
+        };
+        Ok((full, reference.codes.slice(0, frames)))
+    }
+}
+
 impl Reference {
     fn validate(&self) -> Result<()> {
         if self.transcript.trim().is_empty()
@@ -370,6 +425,61 @@ impl Breeze {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continuation_has_one_transcript_and_keeps_the_reference_reusable() -> Result<()> {
+        let g = Generation::default();
+        let mut r = Request::new(" along the river. ");
+        r.speaker = "S2".into();
+        r.reference = Some(Reference {
+            transcript: "We walked ".into(),
+            codes: AudioCodes::new(2, 16, (0..32).collect())?,
+        });
+        let mut options = Continuation::default();
+        assert!(!options.omit_reference);
+        let (full, codes) = options.prepare(&r, &g)?;
+        assert_eq!(
+            full.segment(&full.text, true),
+            "[S2]We walked along the river."
+        );
+        assert!(full.reference.is_none());
+        assert_eq!(codes.frames, 2);
+        options.drop_last_frame = true;
+        let (_, trimmed) = options.prepare(&r, &g)?;
+        assert_eq!(trimmed.frames, 1);
+        assert_eq!(trimmed.data, codes.data[..16]);
+        options.omit_reference = true;
+        let (same, hidden) = options.prepare(&r, &g)?;
+        assert_eq!(same.text, full.text);
+        assert_eq!(hidden.data, trimmed.data);
+        assert_eq!(r.reference.as_ref().unwrap().codes.frames, 2);
+        r.text = ", then stopped.".into();
+        assert_eq!(options.prepare(&r, &g)?.0.text, "We walked, then stopped.");
+        r.reference.as_mut().unwrap().transcript = "我们走到".into();
+        r.text = "河边。".into();
+        assert_eq!(options.prepare(&r, &g)?.0.text, "我们走到河边。");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_continuation_inputs() -> Result<()> {
+        let mut r = Request::new("world!");
+        let mut g = Generation::default();
+        let mut options = Continuation::default();
+        assert!(options.prepare(&r, &g).is_err());
+        r.reference = Some(Reference {
+            transcript: "Hello".into(),
+            codes: AudioCodes::new(1, 16, vec![0; 16])?,
+        });
+        options.prepare(&r, &g)?;
+        options.drop_last_frame = true;
+        assert!(options.prepare(&r, &g).is_err());
+        options.drop_last_frame = false;
+        r.instruction = "Be gentle.".into();
+        g.dual_cfg = Some((1., 2.));
+        assert!(options.prepare(&r, &g).is_err());
+        Ok(())
+    }
+
     #[test]
     fn speaker_and_instruction_boundaries() {
         let mut r = Request::new("(laugh) Hello.");

@@ -81,6 +81,57 @@ Generation stops on the backbone EOS token or a length limit.
   override individual choices. The Mac runtime has no CUDA graph capture or
   compiled CUDA shape buckets. See [timings and scope](../BASELINE.md#breeze-tts-2).
 
+## Continue a recording
+
+Give `continue` the exact words already spoken in `--ref-text` and only
+the new words in `--text`. Breeze reads the full sentence once, followed
+by the reference audio frames without an end-of-audio marker. It infers
+where to resume. Choose a clear word boundary and keep the punctuation
+consistent with the full sentence.
+
+For example, if `opening.wav` ends after “river”, run
+
+```sh
+target/release/breeze_tts continue \
+  --ref-audio opening.wav \
+  --ref-text 'We would charter a float plane that would land on the river' \
+  --text 'alongside his station and join him.' \
+  --output outputs/continued.wav
+```
+
+By default, the output includes the reference and the new speech decoded
+together. The reference portion is reconstructed by the codec. Without
+`--output`, the command writes `outputs/breeze-continuation.wav`.
+
+- `--drop-last-frame` removes one 80 ms codec frame from the reference
+  before generation and decoding. Try it if the transition sounds awkward.
+  It requires at least two reference frames and can remove part of a word.
+- `--omit-reference` writes only the new speech. The decoder still sees
+  the reference, so the ending matches the same run with the reference
+  included. You can combine both flags.
+
+Only new frames count toward `--max-new-tokens`. The full transcript and
+retained reference share the 2,048-position context with the continuation.
+An optional `--instruction` applies to the full transcript. Use ordinary
+`--cfg-scale` for instruction guidance. Dual guidance is unavailable here.
+
+The library uses the same `Request` and `Generation` settings as synthesis.
+
+```rust
+use breeze_tts::{Audio, Breeze, Continuation, Generation, Request, Result};
+
+fn extend(model: &Breeze, opening: &Audio) -> Result<Audio> {
+    let mut request = Request::new("alongside his station and join him.");
+    request.reference = Some(model.reference(
+        opening, "We would charter a float plane that would land on the river",
+    )?);
+    model.continue_speech(&request, &Generation::default(), Continuation::default())
+}
+```
+
+Use `Continuation { drop_last_frame: true, omit_reference: true }` to trim
+the final input frame and return just the continuation.
+
 ## Multi-speaker dialogue
 
 The [example script](examples/dialogue.json) alternates two voices over four
@@ -233,7 +284,7 @@ BREEZE_BACKEND=metal cargo test --release --offline --locked -p breeze_tts \
 
 Only the last command needs the cached release. Set `BREEZE_BACKEND=cpu`
 for Accelerate. The [inference tests](tests/inference.rs) compare reference
-tokens, streamed and full waveforms, mixed-length batches, partial chunks,
+tokens, streamed and full waveforms, continuation endings, mixed-length batches, partial chunks,
 dialogue boundaries and guidance changes, cancellation and repeatability.
 See [third-party notices](../THIRD_PARTY_NOTICES.md#breeze-tts-2)
 for attribution and model terms.

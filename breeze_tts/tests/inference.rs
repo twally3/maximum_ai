@@ -104,6 +104,32 @@ fn checkpoint() -> Result<()> {
     let batch = model.codes(&requests, &g)?;
     assert_eq!(batch[0].data, EN);
     assert_eq!(batch[1].data, ZH);
+    // Retain some of the English prompt's first frames, then ask the
+    // model to continue it. Omitting the reference must preserve the exact
+    // ending, including the decoder context at the transition.
+    let mut continuation = Request::new("world!");
+    continuation.reference = Some(Reference {
+        transcript: "Hello".into(),
+        codes: batch[0].clone(),
+    });
+    for drop_last_frame in [false, true] {
+        let options = Continuation {
+            drop_last_frame,
+            ..Default::default()
+        };
+        let full = model.continue_speech(&continuation, &g, options)?;
+        let ending = model.continue_speech(
+            &continuation,
+            &g,
+            Continuation {
+                omit_reference: true,
+                ..options
+            },
+        )?;
+        let retained = batch[0].frames - usize::from(drop_last_frame);
+        assert_eq!(ending.samples.len(), g.max_new_tokens * 1920);
+        assert_eq!(full.samples[retained * 1920..], ending.samples);
+    }
     // A zero guidance scale uses only the negative prompt. With dual
     // guidance the pure reference branch should reproduce the clone.
     let mut directed = Request::new("Good morning.");
