@@ -20,23 +20,36 @@ fn axis(size: usize) -> Vec<usize> {
     map
 }
 
+fn fits(bytes: usize, free: Option<usize>) -> bool {
+    // Keep room for decoder scratch in addition to staging a whole window.
+    bytes <= 1 << 30 && free.is_some_and(|n| n >= bytes + (7 << 30))
+}
+
+fn tile_rows(h: usize, w: usize) -> usize {
+    7 * h.min(16) * w.min(16) + 5
+}
+
 pub(super) fn decode(
     target: &Target,
     positions: &[(usize, usize)],
     run: impl Fn(usize, &[(usize, usize)]) -> Tensor,
 ) -> Option<Vec<u8>> {
     let [h, w] = target.grid.map(|d| d * 2);
+    let bytes = positions.len() * tile_rows(h, w) * 3072 * 2 + h * w * 256 * (22 * 4 + 15 * 4);
+    fits(bytes, crate::budget::memory().ok().map(|m| m.0))
+        .then(|| assemble_gpu(target, positions, run))
+}
+
+fn assemble_gpu(
+    target: &Target,
+    positions: &[(usize, usize)],
+    run: impl Fn(usize, &[(usize, usize)]) -> Tensor,
+) -> Vec<u8> {
+    let [h, w] = target.grid.map(|d| d * 2);
     let area = h * w * 256;
     let (a, b) = (h.min(16), w.min(16));
-    let rows = 7 * a * b + 5;
+    let rows = tile_rows(h, w);
     let count = positions.len();
-    // Keep the original two-tile host path for exceptionally large canvases
-    // or devices without room for an entire window plus decoder scratch.
-    let bytes = count * rows * 3072 * 2 + area * (22 * 4 + 15 * 4);
-    let free = crate::budget::memory().ok()?.0;
-    if bytes > 1 << 30 || free < bytes + (7 << 30) {
-        return None;
-    }
     // Preserve the original GEMM shapes. Larger batches change the
     // cuBLAS accumulation order with little benefit on the 4090.
     const BATCH: usize = 2;
@@ -64,7 +77,16 @@ pub(super) fn decode(
         eprintln!("Decoded chunk {}/{}", i + 1, target.frames / 17);
     }
     assert_eq!(invalid.read(), [0, 0], "invalid VAE output");
-    Some(video)
+    video
+}
+
+#[test]
+fn dispatch_requires_staging_and_decoder_space() {
+    let gib = 1 << 30;
+    assert!(fits(gib, Some(8 * gib)));
+    assert!(!fits(gib, Some(8 * gib - 1)));
+    assert!(!fits(gib + 1, Some(24 * gib)));
+    assert!(!fits(1, None));
 }
 
 #[test]
@@ -88,12 +110,10 @@ fn tiled_windows_match_host() {
             .map(|k| gpu::bf(((k * 13 + bias) % 257) as f32 / 52. - 2.5))
             .collect::<Vec<_>>()
     };
-    let Some(result) = decode(&target, &coords, |i, batch| {
+    let result = assemble_gpu(&target, &coords, |i, batch| {
         let data: Vec<_> = batch.iter().flat_map(|&p| pattern(i, p)).collect();
         Tensor::from(&data, 3072)
-    }) else {
-        return;
-    };
+    });
     let (tx, rx) = std::sync::mpsc::channel();
     for i in 0..2 {
         for &p in &coords {

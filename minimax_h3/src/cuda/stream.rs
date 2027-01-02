@@ -21,6 +21,14 @@ unsafe extern "C" {
     fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
 }
 
+// Reopen the same inode, even if its original name changed.
+fn open_direct(file: &File) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECT)
+        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 struct Range {
     file: Arc<File>,
     direct: Option<Arc<File>>,
@@ -101,14 +109,8 @@ impl Stream {
             }
             let fd = entry.file.as_raw_fd();
             let (file, direct) = files.entry(fd).or_insert_with(|| {
-                // Reopen the same inode, even if its original name changed.
                 let file = Arc::new(entry.file.try_clone().unwrap());
-                let direct = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(O_DIRECT)
-                    .open(format!("/proc/self/fd/{fd}"))
-                    .ok()
-                    .map(Arc::new);
+                let direct = open_direct(&file).ok().map(Arc::new);
                 (file, direct)
             });
             stream.order.push_back((key, len));
@@ -381,6 +383,44 @@ mod tests {
         w.prefetch_missing(1..48);
         consume(5);
         assert!(w.reader.borrow().order.is_empty());
+    }
+
+    fn check_range(direct: impl FnOnce(&File) -> Option<File>, expect_direct: bool) {
+        let dir = crate::test_dir::TestDir::new();
+        let path = dir.0.join("range");
+        let bytes: Vec<u8> = (0..ALIGN + 37).map(|i| i as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(path).unwrap();
+        let range = Range {
+            direct: direct(&file).map(Arc::new),
+            file: Arc::new(file),
+            offset: 37,
+            len: ALIGN,
+        };
+        let mut buf = vec![0; ALIGN * 3];
+        let data = range.read(&mut buf);
+        // A direct read includes alignment padding and the unaligned prefix.
+        // A buffered retry always starts at byte zero.
+        assert_eq!(data.start != 0, expect_direct, "unexpected I/O path");
+        assert_eq!(buf[data], bytes[37..]);
+    }
+
+    #[test]
+    fn buffered_read_handles_missing_or_short_direct_io() {
+        check_range(|_| None, false);
+        let dir = crate::test_dir::TestDir::new();
+        let empty = dir.0.join("empty");
+        std::fs::write(&empty, []).unwrap();
+        check_range(|_| Some(File::open(empty).unwrap()), false);
+    }
+
+    #[test]
+    #[ignore = "requires O_DIRECT support in the temporary directory"]
+    fn direct_io_reads_unaligned_range_through_eof() {
+        check_range(
+            |file| Some(open_direct(file).expect("O_DIRECT unavailable")),
+            true,
+        );
     }
 
     #[test]
