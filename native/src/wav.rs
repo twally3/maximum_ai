@@ -5,6 +5,8 @@ use std::{
     path::Path,
 };
 
+const PCM_BUFFER_BYTES: usize = 64 * 1024;
+
 /// Read 16 kHz mono PCM16 or float32 RIFF WAV without conversion.
 pub fn read_wav(path: impl AsRef<Path>) -> Result<Vec<f32>> {
     mono(&mut File::open(path)?)
@@ -100,7 +102,7 @@ impl Pcm {
         }
         let remaining = limit.saturating_sub(samples.len() / self.channels);
         let mut left = (len / stride).min(remaining) * stride;
-        let mut buf = [0; 8192];
+        let mut buf = [0; PCM_BUFFER_BYTES];
         while left > 0 {
             let n = left.min(buf.len());
             input.read_exact(&mut buf[..n])?;
@@ -113,13 +115,17 @@ impl Pcm {
                         .map(|&v| i16::from_le_bytes(v) as f32 / 32768.),
                 );
             } else {
-                for &v in buf[..n].as_chunks::<4>().0 {
-                    let sample = f32::from_le_bytes(v);
-                    if !sample.is_finite() {
-                        return Err(invalid("Non-finite PCM sample"));
-                    }
-                    samples.push(sample);
+                let values = buf[..n]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes);
+                // A full reduction lets the compiler vectorize the finite check.
+                if !values.clone().fold(true, |ok, v| ok & v.is_finite()) {
+                    return Err(invalid("Non-finite PCM sample"));
                 }
+                samples.extend(values);
             }
             left -= n;
         }
@@ -211,6 +217,24 @@ mod tests {
     fn mono_wav_preserves_pcm_and_float_samples() -> Result<()> {
         assert_eq!(decode(&wav(1, 16, &[0, 128, 0, 0, 0, 64]))?, [-1., 0., 0.5]);
         assert_eq!(decode(&wav(3, 32, &0.125f32.to_le_bytes()))?, [0.125]);
+        Ok(())
+    }
+
+    #[test]
+    fn float_samples_are_checked_across_read_boundaries() -> Result<()> {
+        let boundary = PCM_BUFFER_BYTES / size_of::<f32>();
+        let mut samples = vec![0.25f32; boundary + 1];
+        samples[boundary - 1] = -0.125;
+        samples[boundary] = 0.75;
+        let mut pcm: Vec<_> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(decode(&wav(3, 32, &pcm))?, samples);
+        for offset in [PCM_BUFFER_BYTES - 4, PCM_BUFFER_BYTES] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                pcm[offset..offset + 4].copy_from_slice(&bad.to_le_bytes());
+                assert!(decode(&wav(3, 32, &pcm)).is_err());
+            }
+            pcm[offset..offset + 4].copy_from_slice(&samples[offset / 4].to_le_bytes());
+        }
         Ok(())
     }
 
