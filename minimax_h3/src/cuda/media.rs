@@ -1,9 +1,14 @@
 //! Linux media interchange without a codec runtime. AVI stores top-down
 //! BGRA frames and interleaved 32 kHz PCM16. Offsets are relative to movi.
 use super::{Image, Kind, Reference, Target, fit};
+use native::{
+    Result, invalid, polyphase,
+    riff::Chunks,
+    wav::{self, Pcm},
+};
 use std::{
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -123,25 +128,8 @@ pub fn save(path: &Path, target: &Target, video: &[u8], audio: &[f32]) -> io::Re
 fn word(data: &[u8], pos: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?))
 }
-fn chunks(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-    std::iter::from_fn(move || {
-        let n = word(bytes, 4)? as usize;
-        let item = (&bytes[..4], bytes.get(8..8 + n)?);
-        bytes = bytes.get(8 + n + n % 2..).unwrap_or_default();
-        Some(item)
-    })
-}
-fn find<'a>(data: &'a [u8], id: &[u8]) -> Option<&'a [u8]> {
-    chunks(data).find_map(|(tag, b)| {
-        if tag == id {
-            Some(b)
-        } else if tag == b"LIST" && b.starts_with(id) {
-            b.get(4..)
-        } else {
-            None
-        }
-    })
-}
+// Bound both compressed inputs and the decoded staging buffer for a single image.
+const MAX_IMAGE_BYTES: usize = 256 << 20;
 
 fn decode_jpeg(data: &[u8]) -> Option<(Bitmap, Vec<u8>)> {
     unsafe extern "C" {
@@ -173,7 +161,7 @@ fn decode_jpeg(data: &[u8]) -> Option<(Bitmap, Vec<u8>)> {
         bottom_up: false,
         bytes: 3,
     };
-    let mut pixels = vec![0; (bmp.width * 3).next_multiple_of(4) * bmp.height];
+    let mut pixels = vec![0; bmp.size()?];
     if !unsafe {
         h3_jpeg(
             data.as_ptr(),
@@ -202,6 +190,7 @@ impl Bitmap {
         let height = h.unsigned_abs() as usize;
         let bits = word(header, 12)? >> 16;
         if word(header, 0)? < 40
+            || word(header, 12)? & 65535 != 1
             || word(header, 16)? != 0
             || !matches!(bits, 24 | 32)
             || !(1..=32768).contains(&width)
@@ -215,6 +204,12 @@ impl Bitmap {
             bottom_up: h > 0,
             bytes: (bits / 8) as usize,
         })
+    }
+    fn size(&self) -> Option<usize> {
+        let bytes = (self.width * self.bytes)
+            .next_multiple_of(4)
+            .checked_mul(self.height)?;
+        (bytes <= MAX_IMAGE_BYTES).then_some(bytes)
     }
     fn resize(&self, src: &[u8], [rows, cols]: [usize; 2], crop: bool) -> Option<Image> {
         let stride = (self.bytes * self.width).next_multiple_of(4);
@@ -257,186 +252,226 @@ impl Bitmap {
         Some(Image { w, h, pixels })
     }
 }
-fn sound(format: &[u8], data: &[u8], limit: usize) -> Option<Vec<f32>> {
-    let tag = word(format, 0)?;
-    let channels = (tag >> 16) as usize;
-    let rate = word(format, 4)? as usize;
-    let bits = word(format, 12)? >> 16;
-    let bytes = match (tag & 65535, bits) {
-        (1, 16) => 2,
-        (3, 32) => 4,
-        _ => return None,
-    };
-    if !(1..=2).contains(&channels) || !(8000..=384000).contains(&rate) {
-        return None;
+fn source_limit(fmt: Pcm, frames: usize) -> Result<usize> {
+    if !(8000..=384000).contains(&fmt.rate) {
+        return Err(invalid("Unsupported reference sample rate"));
     }
-    let n = data.len() / bytes / channels;
-    let mut out = Vec::new();
-    for j in 0..limit.min(n * 32000 / rate) {
-        let t = j * rate / 32000;
-        let f = (j * rate % 32000) as f32 / 32000.;
-        for c in 0..2 {
-            let at = |i: usize| {
-                let pos = (i * channels + c % channels) * bytes;
-                if bytes == 2 {
-                    i16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as f32 / 32768.
-                } else {
-                    f32::from_bits(word(data, pos).unwrap())
-                }
-            };
-            let v = at(t) * (1. - f) + at((t + 1).min(n - 1)) * f;
-            if !v.is_finite() {
-                return None;
-            }
-            out.push(v);
-        }
-    }
-    Some(out)
+    polyphase::source_frames(frames, fmt.rate, 32000)
 }
 
-fn decode(data: &[u8], kind: Kind, t: &Target, edge: usize) -> Option<Reference> {
-    let mut frames = Vec::new();
-    let mut audio = Vec::new();
-    let limit = t.frames * 32000 / 24;
-    match kind {
-        Kind::Audio => {
-            if data.get(8..12)? != b"WAVE" {
-                return None;
-            }
-            let riff = &data[12..];
-            audio = sound(find(riff, b"fmt ")?, find(riff, b"data")?, limit)?;
-            if audio.is_empty() {
-                return None;
+fn stereo(fmt: Pcm, pcm: Vec<f32>, limit: usize) -> Result<Vec<f32>> {
+    let samples = if fmt.channels == 1 {
+        pcm.into_iter().flat_map(|v| [v, v]).collect()
+    } else {
+        pcm
+    };
+    let mut out = polyphase::resample(samples, fmt.rate, 32000)?;
+    out.truncate(2 * limit);
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("Non-finite resampled audio"));
+    }
+    Ok(out)
+}
+
+fn streams(input: &mut (impl Read + Seek), mut header: Chunks) -> Result<(Bitmap, Option<Pcm>)> {
+    let mut video = None;
+    let mut audio = None;
+    while let Some(chunk) = header.next(input)? {
+        if &chunk.id != b"LIST" {
+            continue;
+        }
+        let (id, mut stream) = chunk.list(input)?;
+        if &id != b"strl" {
+            continue;
+        }
+        let mut info = [0; 28];
+        let mut have_header = false;
+        let mut have_format = false;
+        while let Some(field) = stream.next(input)? {
+            match &field.id {
+                b"strh" => {
+                    if have_header || field.len < 56 {
+                        return Err(invalid("Invalid AVI stream header"));
+                    }
+                    input.read_exact(&mut info)?;
+                    have_header = true;
+                }
+                b"strf" => {
+                    if !have_header || have_format {
+                        return Err(invalid("Invalid AVI stream format"));
+                    }
+                    if video.is_none() {
+                        let scale = word(&info, 20).unwrap();
+                        if !info.starts_with(b"vids")
+                            || scale == 0
+                            || scale.checked_mul(24) != word(&info, 24)
+                            || field.len < 40
+                        {
+                            return Err(invalid("Expected 24 fps AVI video first"));
+                        }
+                        let mut dib = [0; 40];
+                        input.read_exact(&mut dib)?;
+                        if word(&dib, 0).unwrap() as usize > field.len {
+                            return Err(invalid("Truncated AVI bitmap header"));
+                        }
+                        video =
+                            Some(Bitmap::dib(&dib).ok_or_else(|| invalid("Invalid AVI bitmap"))?);
+                    } else if audio.is_none() && info.starts_with(b"auds") {
+                        audio = Some(Pcm::read(input, field.len)?);
+                    } else {
+                        return Err(invalid("Expected one video and optional PCM audio stream"));
+                    }
+                    have_format = true;
+                }
+                _ => {}
             }
         }
-        Kind::Video => {
-            if data.get(8..12)? != b"AVI " {
-                return None;
-            }
-            let hdr = find(&data[12..], b"hdrl")?;
-            let mut streams = chunks(hdr).filter_map(|(tag, list)| {
-                (tag == b"LIST")
-                    .then(|| list.strip_prefix(b"strl"))
-                    .flatten()
-            });
-            let video = streams.next()?;
-            let info = find(video, b"strh")?;
-            if !info.starts_with(b"vids")
-                || word(info, 20)? == 0
-                || word(info, 20)?.checked_mul(24)? != word(info, 24)?
-            {
-                return None;
-            }
-            let bmp = Bitmap::dib(find(video, b"strf")?)?;
-            let grid = fit(t.grid, bmp.width as u32, bmp.height as u32);
-            let mut pcm = Vec::new();
-            for (tag, body) in chunks(find(&data[12..], b"movi")?) {
-                if (tag == b"00db" || tag == b"00dc") && frames.len() < t.frames {
-                    frames.push(bmp.resize(body, grid, false)?);
-                } else if tag == b"01wb" {
-                    pcm.extend_from_slice(body);
-                }
-            }
-            if frames.len() < 22 {
-                return None;
-            }
-            if !pcm.is_empty() {
-                audio = sound(find(streams.next()?, b"strf")?, &pcm, limit)?;
-            }
-        }
-        _ => {
-            let jpeg;
-            let (bmp, pixels) = if data.starts_with(b"BM") {
-                (
-                    Bitmap::dib(data.get(14..)?)?,
-                    data.get(word(data, 10)? as usize..)?,
-                )
-            } else if data.starts_with(&[0xff, 0xd8]) {
-                let (bmp, bytes) = decode_jpeg(data)?;
-                jpeg = bytes;
-                (bmp, jpeg.as_slice())
-            } else {
-                return None;
-            };
-            let grid = if kind == Kind::Image {
-                let (w, h) = (bmp.width, bmp.height);
-                if w > 4 * h || h > 4 * w {
-                    return None;
-                }
-                [h, w].map(|v| {
-                    (v as f64 / w.min(h) as f64 * edge as f64 / 32.).round_ties_even() as usize
-                })
-            } else {
-                t.grid
-            };
-            frames.push(bmp.resize(pixels, grid, kind == Kind::Last)?);
+        if !have_format {
+            return Err(invalid("Missing AVI stream format"));
         }
     }
-    Some(Reference {
-        kind,
+    Ok((video.ok_or_else(|| invalid("Missing AVI video"))?, audio))
+}
+
+fn avi(input: &mut (impl Read + Seek), t: &Target, limit: usize) -> Result<Reference> {
+    let mut riff = Chunks::open(input, b"AVI ")?;
+    let mut header = None;
+    let mut movie = None;
+    while let Some(chunk) = riff.next(input)? {
+        if &chunk.id == b"LIST" {
+            let (id, list) = chunk.list(input)?;
+            match &id {
+                b"hdrl" => header = Some(list),
+                b"movi" => movie = Some(list),
+                _ => {}
+            }
+        }
+    }
+    let (bmp, fmt) = streams(input, header.ok_or_else(|| invalid("Missing AVI header"))?)?;
+    let mut movie = movie.ok_or_else(|| invalid("Missing AVI movie"))?;
+    let source_frames = fmt
+        .map(|f| source_limit(f, limit))
+        .transpose()?
+        .unwrap_or(0);
+    let size = bmp.size().ok_or_else(|| invalid("AVI frame too large"))?;
+    let grid = fit(t.grid, bmp.width as u32, bmp.height as u32);
+    let mut pixels = Vec::new();
+    let mut frames = Vec::new();
+    let mut pcm = Vec::new();
+    while frames.len() < t.frames || fmt.is_some_and(|f| pcm.len() / f.channels < source_frames) {
+        let Some(chunk) = movie.next(input)? else {
+            break;
+        };
+        match &chunk.id {
+            b"00db" | b"00dc" if frames.len() < t.frames => {
+                if chunk.len < size {
+                    return Err(invalid("Truncated AVI frame"));
+                }
+                pixels.resize(size, 0);
+                input.read_exact(&mut pixels)?;
+                frames.push(
+                    bmp.resize(&pixels, grid, false)
+                        .ok_or_else(|| invalid("Invalid AVI frame"))?,
+                );
+            }
+            b"01wb" => {
+                let fmt = fmt.ok_or_else(|| invalid("Missing AVI audio format"))?;
+                fmt.append(input, chunk.len, source_frames, &mut pcm)?;
+            }
+            _ => {}
+        }
+    }
+    if frames.len() < 22 {
+        return Err(invalid("Need at least 22 AVI frames"));
+    }
+    let audio = match fmt {
+        Some(fmt) => stereo(fmt, pcm, limit)?,
+        None => Vec::new(),
+    };
+    Ok(Reference {
+        kind: Kind::Video,
         frames,
         audio,
     })
 }
-pub fn load(path: &Path, kind: Kind, target: &Target, edge: usize) -> Result<Reference, String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    decode(&data,kind,target,edge).ok_or_else(|| {
-        format!("Cannot decode {}. Use JPEG, uncompressed BMP, 24 fps DIB AVI (22+ frames), or PCM16/float32 WAV.",path.display())
-    })
+
+fn still(data: &[u8], kind: Kind, t: &Target, edge: usize) -> Option<Image> {
+    let jpeg;
+    let (bmp, pixels) = if data.starts_with(b"BM") {
+        (
+            Bitmap::dib(data.get(14..)?)?,
+            data.get(word(data, 10)? as usize..)?,
+        )
+    } else if data.starts_with(&[0xff, 0xd8]) {
+        let (bmp, bytes) = decode_jpeg(data)?;
+        jpeg = bytes;
+        (bmp, jpeg.as_slice())
+    } else {
+        return None;
+    };
+    let grid = if kind == Kind::Image {
+        let (w, h) = (bmp.width, bmp.height);
+        if w > 4 * h || h > 4 * w {
+            return None;
+        }
+        [h, w].map(|v| (v as f64 / w.min(h) as f64 * edge as f64 / 32.).round_ties_even() as usize)
+    } else {
+        t.grid
+    };
+    bmp.size()?;
+    bmp.resize(pixels, grid, kind == Kind::Last)
 }
 
-#[test]
-fn round_trip() -> io::Result<()> {
-    let dir = crate::test_dir::TestDir::new();
-    let path = dir.0.join("test.avi");
-    let t = Target {
-        grid: [2, 3],
-        frames: 22,
-        steps: 2,
-        max_tokens: 65536,
-    };
-    let video = [20, 60, 200, 255].repeat(96 * 64 * 22);
-    let audio = [0.25, -0.5].repeat(32000);
-    save(&path, &t, &video, &audio)?;
-    assert!(save(&path, &t, &video, &audio).is_err());
-    let file = std::fs::read(path)?;
-    assert_eq!(word(&file, 4).unwrap() as usize + 8, file.len());
-    let r = decode(&file, Kind::Video, &t, 0).unwrap();
-    assert_eq!(r.frames.len(), 22);
-    assert_eq!(&r.frames[12].pixels[..4], &[200, 60, 20, 255]);
-    assert_eq!(r.audio, audio[..22 * 32000 / 24 * 2]);
-    Ok(())
+fn read_reference(
+    input: &mut (impl Read + Seek),
+    kind: Kind,
+    t: &Target,
+    edge: usize,
+) -> Result<Reference> {
+    let limit = t.frames * 32000 / 24;
+    match kind {
+        Kind::Audio => {
+            let (fmt, samples) = wav::read_pcm(input, |fmt| source_limit(fmt, limit))?;
+            if samples.is_empty() {
+                return Err(invalid("Empty WAV"));
+            }
+            Ok(Reference {
+                kind,
+                frames: Vec::new(),
+                audio: stereo(fmt, samples, limit)?,
+            })
+        }
+        Kind::Video => avi(input, t, limit),
+        _ => {
+            let size = input.seek(SeekFrom::End(0))?;
+            if size > MAX_IMAGE_BYTES as u64 {
+                return Err(invalid("Image too large"));
+            }
+            input.rewind()?;
+            let mut data = vec![0; size as usize];
+            input.read_exact(&mut data)?;
+            let frame =
+                still(&data, kind, t, edge).ok_or_else(|| invalid("Invalid JPEG or BMP"))?;
+            Ok(Reference {
+                kind,
+                frames: vec![frame],
+                audio: Vec::new(),
+            })
+        }
+    }
 }
 
-#[test]
-fn bottom_up_bmp_and_mono_wav() {
-    let target = Target {
-        grid: [1, 1],
-        frames: 22,
-        steps: 2,
-        max_tokens: 1024,
-    };
-    let mut bmp = b"BM".to_vec();
-    words(
-        &mut bmp,
-        &[62, 0, 54, 40, 1, 2, 1 | (24 << 16), 0, 8, 0, 0, 0, 0],
-    );
-    bmp.extend([0, 0, 255, 0, 255, 0, 0, 0]);
-    let img = decode(&bmp, Kind::First, &target, 32)
-        .unwrap()
-        .frames
-        .remove(0);
-    assert_eq!(&img.pixels[..4], &[0, 0, 255, 255]);
-    assert_eq!(&img.pixels[31 * 32 * 4..][..4], &[255, 0, 0, 255]);
-    bmp.pop();
-    assert!(decode(&bmp, Kind::First, &target, 32).is_none());
-    let mut wav = b"RIFF".to_vec();
-    words(&mut wav, &[40]);
-    wav.extend(b"WAVE");
-    let mut fmt = Vec::new();
-    words(&mut fmt, &[1 | (1 << 16), 16000, 32000, 2 | (16 << 16)]);
-    chunk(&mut wav, b"fmt ", &fmt);
-    chunk(&mut wav, b"data", &[0, 0, 0, 64]);
-    let audio = decode(&wav, Kind::Audio, &target, 0).unwrap().audio;
-    assert_eq!(audio, [0., 0., 0.25, 0.25, 0.5, 0.5, 0.5, 0.5]);
+pub fn load(
+    path: &Path,
+    kind: Kind,
+    target: &Target,
+    edge: usize,
+) -> std::result::Result<Reference, String> {
+    let mut input = File::open(path).map_err(|e| e.to_string())?;
+    read_reference(&mut input, kind, target, edge)
+        .map_err(|e| format!("Cannot decode {}: {e}. Use JPEG, uncompressed BMP, 24 fps DIB AVI (22+ frames), or PCM16/float32 WAV.",path.display()))
 }
+
+#[cfg(test)]
+#[path = "media_tests.rs"]
+mod tests;

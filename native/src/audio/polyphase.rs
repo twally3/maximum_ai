@@ -71,8 +71,22 @@ fn phases(up: usize, down: usize) -> Vec<Vec<f32>> {
         .collect()
 }
 
-pub(super) fn resample(samples: Vec<f32>, source: u32, target: u32) -> Result<Vec<f32>> {
+/// Input frames needed to compute a prefix, including the filter's right wing.
+pub fn source_frames(frames: usize, source: u32, target: u32) -> Result<usize> {
     let (up, down) = ratio(source, target)?;
+    if up == down || frames == 0 {
+        return Ok(frames);
+    }
+    let last = (frames - 1) as u128 * down as u128 + 10 * up.max(down) as u128;
+    Ok(usize::try_from(last / up as u128 + 1)?)
+}
+
+/// Resample interleaved stereo, preserving the input allocation at equal rates.
+pub fn resample(samples: Vec<f32>, source: u32, target: u32) -> Result<Vec<f32>> {
+    let (up, down) = ratio(source, target)?;
+    if !samples.len().is_multiple_of(2) {
+        return Err(invalid("Incomplete stereo frame"));
+    }
     if up == down || samples.is_empty() {
         return Ok(samples);
     }
@@ -107,4 +121,42 @@ pub(super) fn resample(samples: Vec<f32>, source: u32, target: u32) -> Result<Ve
         output.extend_from_slice(&[left, right]);
     }
     Ok(output)
+}
+
+#[test]
+fn stereo_polyphase_matches_scipy() -> Result<()> {
+    let input: Vec<f32> = (0..514)
+        .map(|i| ((i * 7 % 31) as f32 - 15.) / 16.)
+        .collect();
+    // SciPy 1.18.1 resample_poly(input.reshape(-1, 2), up, down, axis=0).
+    // Both channels at the first frame, frame 55 and the final zero-padded edge.
+    #[rustfmt::skip]
+    let cases = [
+        (16000, 771, [-0.9380683, -0.5003031, -0.6406347, 0.14026242, 0.29772273, 0.3376404]),
+        (22050, 560, [-0.9381329, -0.50033754, -0.19084522, 0.71937597, 0.18937112, 0.20381878]),
+        (24000, 514, [-0.9379851, -0.50025874, -0.17914644, 0.5185851, 0.4070108, 0.50715137]),
+        (32000, 386, [-0.9380683, -0.5003031, 0.21488951, 1.133497, 0.29772273, 0.3376404]),
+        (44100, 280, [-0.9381329, -0.50033754, -0.047701366, -0.038893703, 0.4454149, 0.63839847]),
+        (44117, 280, [-0.938133, -0.5003376, -0.07829364, -0.06784277, 0.433267, 0.5680229]),
+        (96000, 129, [-0.4928814, -0.14468883, -0.045878556, 0.34393993, -0.03798239, 0.29482183]),
+    ];
+    for (source, len, expected) in cases {
+        let output = resample(input.clone(), source, 48000)?;
+        assert_eq!(output.len(), len * 2);
+        let indices = [0, 1, 110, 111, output.len() - 2, output.len() - 1];
+        for (i, value) in indices.into_iter().zip(expected) {
+            let tolerance = if source == 96000 { 2e-7 } else { 0. };
+            assert!(
+                (output[i] - value).abs() <= tolerance,
+                "{source} Hz sample {i}: {} vs {value}",
+                output[i]
+            );
+        }
+    }
+    let ptr = input.as_ptr();
+    let unchanged = resample(input, 48000, 48000)?;
+    assert_eq!(unchanged.as_ptr(), ptr);
+    assert!(resample(vec![], 0, 48000).is_err());
+    assert!(resample(vec![], 16000, 0).is_err());
+    Ok(())
 }

@@ -2,6 +2,9 @@ pub mod checkpoint;
 pub mod gguf;
 pub mod json;
 pub mod log_mel;
+#[path = "audio/polyphase.rs"]
+pub mod polyphase;
+pub mod riff;
 #[cfg(target_os = "macos")]
 pub mod runtime;
 #[cfg(target_os = "macos")]

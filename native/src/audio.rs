@@ -1,7 +1,7 @@
 use crate::{Result, invalid, tensor::Tensor};
 use std::{ffi::c_void, os::unix::ffi::OsStrExt, path::Path};
 
-mod polyphase;
+use crate::polyphase;
 
 #[repr(C)]
 #[derive(Default)]
