@@ -258,3 +258,40 @@ fn avi_reads_only_requested_frames_and_audio() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn failed_export_can_retry_without_disturbing_completed_seeds() -> io::Result<()> {
+    let dir = crate::test_dir::TestDir::new();
+    let first = dir.0.join("clip.avi");
+    let second = dir.0.join("clip-seed-7.avi");
+    publish(&first, |out| out.write_all(b"first seed"))?;
+    let error = publish(&second, |out| {
+        out.write_all(b"RIFF")?;
+        out.flush()?;
+        assert!(!second.exists());
+        Err(io::Error::other("injected write error"))
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "injected write error");
+    assert!(!second.exists());
+    assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
+    publish(&second, |out| out.write_all(b"retry"))?;
+    assert_eq!(fs::read(first)?, b"first seed");
+    assert_eq!(fs::read(second)?, b"retry");
+    Ok(())
+}
+
+#[test]
+fn concurrent_export_does_not_replace_destination() -> io::Result<()> {
+    let dir = crate::test_dir::TestDir::new();
+    let path = dir.0.join("race.avi");
+    let error = publish(&path, |out| {
+        out.write_all(b"late")?;
+        publish(&path, |winner| winner.write_all(b"winner"))
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(path)?, b"winner");
+    assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
+    Ok(())
+}

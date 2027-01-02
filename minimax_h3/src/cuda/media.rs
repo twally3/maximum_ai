@@ -7,9 +7,10 @@ use native::{
     wav::{self, Pcm},
 };
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 fn words(out: &mut Vec<u8>, v: &[u32]) {
@@ -36,6 +37,39 @@ fn stream(header: &mut Vec<u8>, kind: &[u8; 8], fields: &[u32], format: &[u32]) 
     chunk(header, b"LIST", &list);
 }
 pub fn save(path: &Path, target: &Target, video: &[u8], audio: &[f32]) -> io::Result<()> {
+    publish(path, |out| write_avi(out, target, video, audio))
+}
+
+struct PartialFile(PathBuf);
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn publish(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temporary, file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let sibling = path.with_file_name(format!(".h3-{}-{id}.part", std::process::id()));
+        match File::create_new(&sibling) {
+            Ok(file) => break (PartialFile(sibling), file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let mut out = BufWriter::new(file);
+    write(&mut out)?;
+    out.flush()?;
+    drop(out);
+    // Atomically publish the complete file only if no other writer won the race.
+    fs::hard_link(&temporary.0, path)
+}
+
+fn write_avi(out: &mut impl Write, target: &Target, video: &[u8], audio: &[f32]) -> io::Result<()> {
     let [h, w] = target.grid.map(|x| (x * 32) as u32);
     let frames = target.frames as u32;
     let size = w * h * 4;
@@ -96,7 +130,6 @@ pub fn save(path: &Path, target: &Target, video: &[u8], audio: &[f32]) -> io::Re
     prefix.extend(b"LIST");
     words(&mut prefix, &[movi]);
     prefix.extend(b"movi");
-    let mut out = BufWriter::new(File::create_new(path)?);
     out.write_all(&prefix)?;
     let mut index = Vec::new();
     let mut offset = 4;
@@ -121,8 +154,7 @@ pub fn save(path: &Path, target: &Target, video: &[u8], audio: &[f32]) -> io::Re
     }
     out.write_all(b"idx1")?;
     out.write_all(&(index.len() as u32).to_le_bytes())?;
-    out.write_all(&index)?;
-    out.flush()
+    out.write_all(&index)
 }
 
 fn word(data: &[u8], pos: usize) -> Option<u32> {
