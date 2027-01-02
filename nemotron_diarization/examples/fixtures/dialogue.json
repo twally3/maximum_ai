@@ -1,0 +1,11 @@
+{
+  "duration_ms": 14430,
+  "turns": [
+    {"speaker": 0, "start_ms": 300, "end_ms": 2230, "seed": 201, "text": "Do you still have the keys to the old station?"},
+    {"speaker": 1, "start_ms": 2510, "end_ms": 4490, "seed": 202, "text": "Yes, I found them in the pocket of my winter coat."},
+    {"speaker": 0, "start_ms": 4770, "end_ms": 7330, "seed": 203, "text": "Good. The last train leaves at nine tonight."},
+    {"speaker": 1, "start_ms": 7610, "end_ms": 9480, "seed": 204, "text": "That gives us enough time to walk down to the river."},
+    {"speaker": 0, "start_ms": 9760, "end_ms": 11710, "seed": 205, "text": "Let's take the path through the woods."},
+    {"speaker": 1, "start_ms": 11990, "end_ms": 14230, "seed": 206, "text": "I'll bring a flashlight in case it gets dark."}
+  ]
+}

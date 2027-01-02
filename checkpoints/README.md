@@ -16,6 +16,7 @@ Run the model CLI from the workspace root. A first run downloads model data and 
 | [Qwen3-TTS](../qwen3_tts/README.md) | Base, CustomVoice, VoiceDesign and Tokenizer-12Hz | [Speech models and tokenizer](../qwen3_tts/src/releases.rs) |
 | [Qwen Image 2.1](../qwen_image/README.md) | Turbo (default) or base Diffusers pipeline | [Component releases](../qwen_image/src/releases.rs) |
 | [MiniMax H3](../minimax_h3/README.md) | Shared Qwen3-VL and VAEs, base or reference transformer, optional LightX2V Turbo or PDD | [H3 and adapters](../minimax_h3/src/releases.rs) |
+| [Nemotron 3 Diarization](../nemotron_diarization/README.md) | FP32 Sortformer, model and processor configurations | [Pinned files](../nemotron_diarization/src/releases.rs) |
 | [Nemotron](../nemotron/README.md) | 3.5 ASR Streaming 0.6B Q8_0 GGUF | [Speech recognizer](../nemotron/src/releases.rs) |
 | [Parakeet](../parakeet/README.md) | TDT 0.6B v3 Q8_0 GGUF | [Speech recognizer](../parakeet/src/releases.rs) |
 
@@ -37,6 +38,7 @@ Cargo's `--offline` flag controls Cargo network access. Use the model CLI flag a
 | --- | --- | --- | --- |
 | ACE Music | Flash components selected by command and `--bits` | `--model` | `--revision` (pinned commit only) |
 | MiniMax H3 | Pipeline | `--model` | `--revision` (pinned commit only) |
+| Nemotron 3 Diarization | Complete release | `--model` | `--revision` (pinned commit only) |
 | Nemotron and Parakeet | Speech recognizer | `--model` | `--revision` |
 | Qwen Image 2.1 | Pipeline | `--model` | `--revision` (pinned commit only) |
 | Breeze TTS 2 | Complete release | `--model` | `--revision` (pinned commit only) |

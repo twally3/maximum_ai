@@ -66,6 +66,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nemotron_diarization"
+version = "0.1.0"
+dependencies = [
+ "checkpoints",
+ "native",
+ "nemotron",
+ "parakeet",
+]
+
+[[package]]
 name = "parakeet"
 version = "0.1.0"
 dependencies = [

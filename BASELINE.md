@@ -1698,3 +1698,44 @@ BREEZE_BACKEND=cpu cargo test --release --offline --locked -p breeze_tts \
 BREEZE_BACKEND=metal cargo test --release --offline --locked -p breeze_tts \
   --test inference -- --ignored --nocapture --test-threads=1
 ```
+
+## Nemotron 3 Diarization
+
+[Reproduction instructions](nemotron_diarization/README.md#reference-tests)
+use the FP32 checkpoint at `52a432672732425e4c19765b9fec9b5810e6f4ba` and
+the same audio and NeMo probability tensors as Transformers revision
+`bca8e2bce57fcb10b418a54c37b8585d35449c16`. All eight speakers were checked
+at 10 ms resolution. The reference uses absolute tolerance 0.001 and excludes
+the last eight frames because end padding changes the final convolution's
+right neighbor. A separate check includes those frames. All 180,160
+binary activity decisions at the default threshold of 0.5 agreed with
+the reference on both backends.
+
+| Fixture | Frames | Max absolute error, CPU | Max absolute error, Metal |
+| --- | ---: | ---: | ---: |
+| Offline excerpt | 3,000 | 0.00000626 | 0.00000716 |
+| Offline conversation | 9,760 | 0.00001658 | 0.00001705 |
+| Low-latency conversation | 9,760 | 0.00001404 | 0.00001404 |
+
+The [benchmark](nemotron_diarization/examples/diarization_bench.rs) used
+an Apple M3 Max and a release build. Each measurement is the median of
+three runs after one warmup. The input was the 97.6 s mono conversation,
+batch size one. Times include feature extraction, encoder, classifier and
+cache updates through final logits. Audio decoding, loading, segment
+formatting and ASR are excluded. Cached verification and loading took
+0.160 s on CPU and 0.305 s on Metal.
+
+| Backend | Offline | Audio seconds/s | Low latency | Audio seconds/s |
+| --- | ---: | ---: | ---: | ---: |
+| Accelerate | 0.739 s | 132.1 | 15.085 s | 6.5 |
+| Metal + Accelerate | 0.110 s | 884.7 | 2.416 s | 40.4 |
+
+The Metal encoder batches the 31 layers into one command buffer per step
+and keeps attention output in FP32. Low latency emits 720 ms per step
+with 320 ms of look-ahead. The timing measures compute on buffered input
+and excludes waiting for live samples.
+
+The workspace prohibits executing model source code. The comparison uses
+the upstream test data for numerical parity. There is no matched Transformers
+wall-clock measurement. [NVIDIA's published speeds](https://huggingface.co/nvidia/Nemotron-3-Diarization#inference-speed-evaluation)
+use NeMo, BF16 and an RTX PRO 5000.

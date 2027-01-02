@@ -13,6 +13,7 @@ Run AI models locally on macOS with Rust. The workspace uses the Rust standard l
 | [Qwen3-TTS](qwen3_tts/README.md) | Generate or stream speech, clone a voice and encode or decode speech tokens. |
 | [Qwen Image 2.1](qwen_image/README.md) | Generate RGBA PNGs and edit up to ten ordered references with base or Turbo. |
 | [MiniMax H3](minimax_h3/README.md) | Generate video with stereo audio from text, endpoints or ordered references. Supports LightX2V Turbo and Alibaba PAI PDD. |
+| [Nemotron 3 Diarization](nemotron_diarization/README.md) | Identify when up to eight speakers talk in a recording or live stream. Label words from Nemotron or Parakeet ASR. |
 | [Nemotron 3.5 ASR](nemotron/README.md) | Transcribe speech from WAV files or a live microphone with streaming partial results. |
 | [Parakeet](parakeet/README.md) | Transcribe speech to text with word timestamps. |
 | [checkpoints](checkpoints/README.md) | Download, cache and verify Hugging Face checkpoints. |
@@ -36,6 +37,7 @@ cargo run --release -p qwen_image -- --help
 cargo run --release -p minimax_h3 -- --help
 cargo run --release -p parakeet -- --help
 cargo run --release -p nemotron -- --help
+cargo run --release -p nemotron_diarization -- --help
 ```
 
 The build and help commands do not download weights. On first use, each model downloads its [pinned checkpoints](checkpoints/README.md) to `models/`. Use `--local-files-only` to run offline. Give each run a new output path under `outputs/`. Git ignores both directories.
@@ -118,9 +120,26 @@ cargo run --release -p nemotron -- parakeet/tests/fixtures/welcome.wav --stream 
 cargo run --release -p nemotron -- --list-devices
 ```
 
+For [speaker diarization](nemotron_diarization/README.md#cargo-examples),
+try the standalone overlap detector or identify the speaker of each word
+with Parakeet or Nemotron. The [bundled recordings](nemotron_diarization/examples/fixtures/README.md)
+use synthetic Breeze TTS 2 voices for research and non-commercial use only.
+
+```sh
+cargo run --release -p nemotron_diarization --no-default-features --example overlapping_speech
+clip=nemotron_diarization/examples/fixtures/dialogue.wav
+cargo run --release -p nemotron_diarization -- "$clip" --asr --json
+cargo run --release -p nemotron_diarization --no-default-features --features metal,nemotron -- "$clip" --asr --json
+```
+
 ## Build features
 
 The model projects enable `metal` by default. They use Metal on supported devices and Accelerate for CPU operations. ACE Music, MiniMax H3 and Qwen Image require Metal for inference. For the other models, to use the CPU for one run, pass `--backend cpu` after `--`. To exclude Metal at build time, use `--no-default-features`. Both builds require macOS.
+
+[Nemotron 3 Diarization](nemotron_diarization/README.md#cargo-features)
+enables `parakeet` and `metal` by default. Add `--features nemotron` to
+include both recognizers and use `--asr nemotron` to switch at runtime.
+With `--no-default-features` alone the build runs on CPU without ASR.
 
 ACE Music and YuE2 also enable `covers` by default for direct transcription with SheetSage2. ACE also uses this feature for Parakeet word recognition. See the [YuE2 build combinations](yue2/README.md#build-features) and [shared runtime settings](native/README.md#runtime-settings).
 
@@ -132,7 +151,7 @@ Run the standard tests without model weights or network access.
 cargo test --offline --locked --workspace --all-targets
 ```
 
-The full suite also exercises Metal, Core Audio and inference. It needs the [ACE Music checkpoints and audio components](ace_music/README.md#checkpoints), both [HTDemucs checkpoints](htdemucs/README.md#checkpoints-and-license), the [MOSS checkpoints and replay fixture](moss_sfx/README.md#tests), the four [YuE2 and SheetSage2 checkpoints](BASELINE.md#reproduce), the [Breeze TTS 2 release](breeze_tts/README.md#build-and-checkpoints), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the two [Qwen Image pipelines](qwen_image/README.md#checkpoints-and-runtime), both [H3 partitions and all eight adapters](minimax_h3/README.md#checkpoints), the [Nemotron GGUF](nemotron/README.md#checkpoint), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The Qwen Image benchmarks include slow 2K workloads. To skip those, append `--skip benchmark_dit_block --skip benchmark_attention_2k --skip full_resolution`. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
+The full suite also exercises Metal, Core Audio and inference. It needs the [ACE Music checkpoints and audio components](ace_music/README.md#checkpoints), both [HTDemucs checkpoints](htdemucs/README.md#checkpoints-and-license), the [MOSS checkpoints and replay fixture](moss_sfx/README.md#tests), the four [YuE2 and SheetSage2 checkpoints](BASELINE.md#reproduce), the [Breeze TTS 2 release](breeze_tts/README.md#build-and-checkpoints), the four [Qwen3-TTS checkpoints](qwen3_tts/README.md#models-and-runtime-settings), the two [Qwen Image pipelines](qwen_image/README.md#checkpoints-and-runtime), both [H3 partitions and all eight adapters](minimax_h3/README.md#checkpoints), the [diarization checkpoint and reference fixtures](nemotron_diarization/README.md#reference-tests), the [Nemotron GGUF](nemotron/README.md#checkpoint), the [Parakeet GGUF](parakeet/README.md#checkpoint) and a compatible Metal GPU. The Qwen Image benchmarks include slow 2K workloads. To skip those, append `--skip benchmark_dit_block --skip benchmark_attention_2k --skip full_resolution`. The fused acoustic test requires macOS 15 or later and Apple GPU family 9 or newer. On older Metal devices, append `--skip fused_acoustic_layer`.
 
 ```sh
 cargo test --offline --locked --release --workspace --all-targets -- --include-ignored --test-threads=1
@@ -144,4 +163,4 @@ See [Contributing](CONTRIBUTING.md) to add a project and [Inference baseline](BA
 
 ## Licenses
 
-See the [Apache 2.0 license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Each upstream model has separate terms for its weights.
+See the [Apache 2.0 license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Each upstream model has separate terms for its weights. The [synthetic diarization recordings](nemotron_diarization/examples/fixtures/README.md) are excluded from Apache 2.0 and restricted to research and non-commercial use.

@@ -1,7 +1,7 @@
 # Third-party notices
 
 The workspace [license](LICENSE) covers the original code. The source
-components and model weights listed below have separate licenses.
+components, model weights and speech fixtures listed below have separate licenses.
 
 ## ACE Music v1 Flash
 
@@ -95,6 +95,14 @@ covers the checkpoint, derived models and self-hosted outputs. This repository
 includes no model weights. The short numerical inference fixtures are
 benchmark results from Breeze TTS 2.
 
+The [diarization WAV fixtures](nemotron_diarization/examples/fixtures/README.md)
+are synthetic illustrative samples generated with Breeze TTS 2 by BreezeBlue.
+They are excluded from the workspace Apache 2.0 license. Use them only for
+research and non-commercial purposes under the
+[included BreezeBlue agreement](nemotron_diarization/examples/fixtures/LICENSE).
+Section 4 covers publication of illustrative examples. Sections 3, 5 and 7.3
+restrict how the outputs can be used.
+
 ## Qwen3-TTS
 
 The [Qwen3-TTS crate](qwen3_tts/README.md) incorporates the Apache-2.0
@@ -125,6 +133,18 @@ and [notice including the MIT terms](parakeet/NOTICE).
 
 NVIDIA's [Parakeet TDT 0.6B v3 weights](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/tree/541d1f99c6b0c3cd0b11a95167540bb8edefd82b)
 are downloaded separately under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## Nemotron 3 Diarization
+
+The [Rust port](nemotron_diarization/README.md) adapts the
+[Transformers implementation](https://github.com/huggingface/transformers/tree/bca8e2bce57fcb10b418a54c37b8585d35449c16/src/transformers/models/nemotron3_diarization)
+and the Nemotron ASR streaming feature extractor at the same revision.
+Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+Licensed under [Apache 2.0](LICENSE). The shared log-mel implementation
+in `native` comes from the Parakeet port described above.
+
+NVIDIA distributes the [Nemotron 3 Diarization weights](https://huggingface.co/nvidia/Nemotron-3-Diarization/tree/52a432672732425e4c19765b9fec9b5810e6f4ba)
+separately under [OpenMDW 1.1](https://openmdw.ai/license/1-1/).
 
 ## Nemotron 3.5 ASR
 

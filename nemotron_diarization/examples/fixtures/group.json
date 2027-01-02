@@ -1,0 +1,13 @@
+{
+  "duration_ms": 23590,
+  "turns": [
+    {"speaker": 0, "start_ms": 300, "end_ms": 3650, "seed": 301, "text": "The museum opens in ten minutes. Is everyone ready?"},
+    {"speaker": 1, "start_ms": 3930, "end_ms": 6020, "seed": 302, "text": "The tickets are printed and the front desk is open."},
+    {"speaker": 2, "start_ms": 6300, "end_ms": 8460, "seed": 303, "text": "I just checked the lights in the dinosaur hall."},
+    {"speaker": 3, "start_ms": 8740, "end_ms": 11670, "seed": 304, "text": "And the first school bus is already here."},
+    {"speaker": 0, "start_ms": 11950, "end_ms": 14080, "seed": 305, "text": "How many children are we expecting today?"},
+    {"speaker": 3, "start_ms": 14360, "end_ms": 18020, "seed": 306, "text": "About thirty, with three teachers and a guide."},
+    {"speaker": 2, "start_ms": 18300, "end_ms": 20470, "seed": 307, "text": "I'll meet them outside and show them the way in."},
+    {"speaker": 1, "start_ms": 20750, "end_ms": 22630, "seed": 308, "text": "Great, I'll get the maps and some pencils."}
+  ]
+}

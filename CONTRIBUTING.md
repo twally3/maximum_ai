@@ -8,8 +8,25 @@
 - Use the system compiler and the platform SDK.
 - Do not download or run model source code.
 - Keep model files in `models/`.
-- Keep generated files in `outputs/`.
-- Do not commit model files or generated files.
+- Never commit model files.
+- Keep generated files in `outputs/` and out of Git, except for the fixtures below.
+
+## Include a generated fixture
+
+A small, fixed sample and its reference data may be committed under a project's
+`examples/fixtures/` or `tests/fixtures/` when they let contributors run an
+example or regression test without first running a separate generator.
+
+- Include only the files needed to demonstrate or test the behavior. Keep
+  alternate renders, intermediate files and run results in `outputs/`.
+- Verify that redistribution is permitted. Identify synthetic media, document
+  the source, model revision, generation settings and any processing alongside
+  the fixture, and include the applicable terms and attribution.
+- Record separate licensing and usage restrictions in
+  [third-party notices](THIRD_PARTY_NOTICES.md). Make the restrictions visible
+  wherever the fixture is introduced.
+- Test the fixture with its consumer and keep the standard tests independent
+  of model downloads.
 
 ## Add a model project
 

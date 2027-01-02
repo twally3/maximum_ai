@@ -1,6 +1,7 @@
 pub mod checkpoint;
 pub mod gguf;
 pub mod json;
+pub mod log_mel;
 pub mod runtime;
 pub mod tensor;
 pub mod wav;

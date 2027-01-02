@@ -1,0 +1,12 @@
+{
+  "duration_ms": 22100,
+  "turns": [
+    {"speaker": 0, "start_ms": 300, "end_ms": 5170, "seed": 101, "text": "Welcome back to the night shift. We're live at the old observatory, high above the city."},
+    {"speaker": 1, "start_ms": 5450, "end_ms": 9890, "seed": 102, "text": "And for the first time in three weeks, there's not a single cloud in the sky."},
+    {"speaker": 0, "start_ms": 10090, "end_ms": 14140, "seed": 103, "text": "We've been standing out here since midnight, waiting for the meteor shower to begin."},
+    {"speaker": 1, "start_ms": 12590, "end_ms": 13270, "seed": 104, "text": "Oh, there's one!"},
+    {"speaker": 0, "start_ms": 14340, "end_ms": 17500, "seed": 105, "text": "Where? I was looking over by the radio tower."},
+    {"speaker": 1, "start_ms": 17100, "end_ms": 21730, "seed": 106, "text": "No, a little to the left. Follow the line of those three bright stars toward the horizon."},
+    {"speaker": 0, "start_ms": 19930, "end_ms": 20990, "seed": 107, "text": "I see it now!"}
+  ]
+}

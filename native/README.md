@@ -8,6 +8,7 @@ Shared macOS operations for the [maximum_ai workspace](../README.md). This libra
 | [runtime](src/runtime.rs) | Per-model backend and attention settings |
 | [checkpoint](src/checkpoint.rs) | Memory-mapped safetensors, shard lists, tensor shapes and FP32, FP16 and BF16 data |
 | [gguf](src/gguf.rs) | GGUF metadata, embedded bytes, incremental tensor loading and optional packed Q8_0 retention |
+| [log_mel](src/log_mel.rs) | Windowing, pre-emphasis, FFT and sparse mel filters for Parakeet and Nemotron 3 Diarization |
 | [wav](src/wav.rs) | Strict 16 kHz mono PCM16 and float32 WAV input for speech recognizers |
 | [audio](src/audio.rs) | Core Audio decoding, mono and interleaved stereo resampling, and FLAC and AAC/M4A output |
 | [icu](src/icu.rs) | NFC normalization and regular expression matching for YuE2, Qwen3-TTS, Qwen Image and MiniMax H3 |

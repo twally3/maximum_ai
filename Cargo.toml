@@ -1,5 +1,5 @@
 [workspace]
-members = ["ace_music", "breeze_tts", "checkpoints", "htdemucs", "minimax_h3", "moss_sfx", "native", "nemotron", "parakeet", "qwen3_tts", "qwen_image", "sheetsage2", "yue2"]
+members = ["ace_music", "breeze_tts", "checkpoints", "htdemucs", "minimax_h3", "moss_sfx", "native", "nemotron", "nemotron_diarization", "parakeet", "qwen3_tts", "qwen_image", "sheetsage2", "yue2"]
 resolver = "3"
 
 [workspace.package]
@@ -14,6 +14,7 @@ checkpoints = { path = "checkpoints" }
 native = { path = "native", default-features = false }
 htdemucs = { path = "htdemucs", default-features = false }
 sheetsage2 = { path = "sheetsage2", default-features = false }
+nemotron = { path = "nemotron", default-features = false }
 parakeet = { path = "parakeet", default-features = false }
 
 [profile.release]

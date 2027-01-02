@@ -1,0 +1,19 @@
+[package]
+name = "nemotron_diarization"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Offline and streaming NVIDIA Nemotron 3 speaker diarization with optional word attribution"
+
+[features]
+default = ["metal", "parakeet"]
+metal = ["native/metal", "nemotron?/metal", "parakeet?/metal"]
+parakeet = ["dep:parakeet"]
+nemotron = ["dep:nemotron"]
+
+[dependencies]
+checkpoints.workspace = true
+native.workspace = true
+nemotron = { workspace = true, optional = true }
+parakeet = { workspace = true, optional = true }
