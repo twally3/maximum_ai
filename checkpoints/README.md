@@ -1,6 +1,6 @@
 # checkpoints
 
-This [maximum_ai](../README.md) library resolves local exports and Hugging Face snapshots. It checks SHA-256 digests with macOS CommonCrypto and uses the system `/usr/bin/curl` for downloads. It has no standalone CLI.
+This [maximum_ai](../README.md) library resolves local exports and Hugging Face snapshots. It checks SHA-256 digests with CommonCrypto on macOS and `/usr/bin/sha256sum` on Linux. Linux verification streams an open file or a bounded reader through standard input. Both platforms use `/usr/bin/curl` for downloads. It has no standalone CLI.
 
 ## Download and reuse models
 

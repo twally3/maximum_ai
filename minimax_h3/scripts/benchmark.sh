@@ -29,16 +29,25 @@ if [ "$#" = 0 ]; then
 fi
 generate() {
     if [ -n "${H3_ADAPTER:-}" ]; then set -- "$@" --adapter "$H3_ADAPTER"; fi
-    MEM=1 /usr/bin/time "$time_flag" target/release/minimax_h3 t2va --local-files-only "$@"
+    LC_ALL=C MEM=1 /usr/bin/time "$time_flag" target/release/minimax_h3 t2va --local-files-only "$@"
 }
 for size do
     out="$dir/$size"
     if [ -f "$out.$extension" ]; then echo "Already exists: $out.$extension" >&2; exit 1; fi
-    echo "$(date) $size ${H3_ADAPTER:-base} schedule points ${H3_STEPS:-$points} cache threshold ${H3_CACHE_THRESHOLD:-0}"
+    echo "$(date) $size ${H3_ADAPTER:-base} seed ${H3_SEED:-86} schedule points ${H3_STEPS:-$points} cache threshold ${H3_CACHE_THRESHOLD:-0}"
     generate --width "${size%x*}" --height "${size#*x}" \
-        --frames "${H3_FRAMES:-120}" --steps "${H3_STEPS:-$points}" --seed 86 --cache-threshold "${H3_CACHE_THRESHOLD:-0}" \
+        --frames "${H3_FRAMES:-120}" --steps "${H3_STEPS:-$points}" --seed "${H3_SEED:-86}" --cache-threshold "${H3_CACHE_THRESHOLD:-0}" \
         --prompt "$prompt" --output "$out.$extension" >"$out.log" 2>&1 || {
         tail -40 "$out.log" >&2; exit 1;
     }
-    grep -E 'Wrote|peak memory footprint|[Mm]aximum resident set size|real ' "$out.log"
+    # GNU time -v reports m:ss or h:mm:ss. BSD time -l reports seconds.
+    awk '
+        /^Checkpoint preparation and verification took / { print }
+        /^Wrote / { print "Generation and export", $NF }
+        /Elapsed \(wall clock\) time/ { print "Process wall time", $NF }
+        $2 == "real" { print "Process wall time", $1 "s" }
+        /Maximum resident set size \(kbytes\)/ { print "Peak host RSS", $NF, "KiB" }
+        /maximum resident set size/ { print "Peak host RSS", $1, "bytes" }
+        /peak memory footprint/ { print }
+    ' "$out.log"
 done

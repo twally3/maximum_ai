@@ -6,7 +6,7 @@ fn main() {
         return;
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
-        panic!("The native crate currently supports macOS only");
+        panic!("The native crate currently supports macOS and Linux");
     }
     if cfg!(feature = "metal") {
         metal_build::compile("maximum_metal", "src/attention.metal", &["src/metal.m"]);

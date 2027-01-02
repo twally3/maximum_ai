@@ -16,7 +16,7 @@ toolkit root. Make its `lib64` directory available to the dynamic loader.
 Checkpoint verification uses `/usr/bin/sha256sum` and downloading uses
 `/usr/bin/curl`. There are no new Cargo dependencies.
 
-Build just H3. The other projects still require macOS. The default CUDA
+Build just H3. The other models still require macOS. The default CUDA
 target is `sm_80` with PTX for newer devices. Set `H3_CUDA_ARCH=sm_89` at
 build time to target the RTX 4090 specifically. The CUDA feature has no
 effect on the macOS build.
@@ -60,9 +60,18 @@ platform-specific differences.
 
 - Use JPEG or uncompressed 24/32-bit BMP for stills, uncompressed 24 fps
   DIB AVI with video first and optional PCM audio second for video, and
-  mono or stereo PCM16/float32 WAV for audio. Linux writes uncompressed
-  BGRA and stereo PCM16 to `outputs/minimax_h3.avi` by default. Allow
-  approximately `width × height × frames × 4` bytes for the file.
+  mono or stereo PCM16/float32 WAV for audio. WAV and AVI audio can use
+  standard or extensible headers and sample rates from 8 to 384 kHz.
+  H3 reads the requested duration plus filter support, duplicates mono,
+  and resamples to 32 kHz with the shared polyphase filter. Still files
+  and individual decoded source images or AVI frames are limited to
+  256 MiB each.
+- Linux writes uncompressed BGRA and stereo PCM16 to
+  `outputs/minimax_h3.avi` by default. Allow approximately
+  `width × height × frames × 4` bytes for the file. Each completed AVI
+  is published from a temporary sibling using a hard link. Choose a
+  filesystem that supports hard links. Existing files and earlier
+  successful seeds are preserved if a later export fails.
 - Supply NFC-normalized text. Linux uses the pinned Qwen splitting rules
   with Rust Unicode predicates. Uncommon combining marks and some letter
   categories may tokenize differently from macOS ICU.
@@ -121,12 +130,22 @@ platform-specific differences.
 
 ### CUDA checks
 
-The first command needs the toolkit but no GPU, weights or network. The
-second runs synthetic GPU checks. The remaining commands prepare and test
-the same 9 GiB subset described under [Short checks](#short-checks).
+Run the portable and CUDA host tests offline without weights or a GPU.
+The H3 build requires the toolkit. The direct I/O test requires a
+temporary directory on a filesystem supporting `O_DIRECT`. Set `TMPDIR`
+to choose one. The test fails if the reader falls back to buffered I/O.
 
 ```sh
+cargo test --offline --locked --no-default-features -p native -p checkpoints
 cargo test --offline --locked -p minimax_h3 --no-default-features --features cuda
+cargo test --offline --locked -p minimax_h3 --no-default-features --features cuda --lib -- --ignored direct_io
+```
+
+Run the synthetic GPU tests, including a direct comparison of GPU and CPU
+tile assembly. The final two commands prepare and test the same 9 GiB
+subset described under [Short checks](#short-checks).
+
+```sh
 cargo test --offline --locked -p minimax_h3 --no-default-features --features cuda --lib -- \
   --ignored --test-threads=1 gpu:: quant:: low_rank_update residual_cache streamed_and_cached tiled_windows
 target/release/minimax_h3 prepare-checks
@@ -743,7 +762,11 @@ is shown separately because it covers GPU resources only.
   Metal allocations. `H3_GPU_ONLY=1` disables split CPU/GPU projections.
 - The optional `minimax_h3/scripts/benchmark.sh` runs offline and requires
   explicit canvas sizes. For example, `H3_ADAPTER=turbo-8 minimax_h3/scripts/benchmark.sh 512x288`
-  renders a full clip. Use `minimax_h3/scripts/inspect.sh outputs/h3/turbo-8/512x288.mp4`
+  renders a full clip. Set `H3_SEED` to override the benchmark default of 86.
+  The summary reports checkpoint preparation, generation through export,
+  total process wall time and peak host RSS. Host RSS excludes device-only
+  allocations. Full logs sit beside each output. Linux uses GNU time
+  and writes AVI. On macOS, use `minimax_h3/scripts/inspect.sh outputs/h3/turbo-8/512x288.mp4`
   to inspect timestamps and audio and write a contact sheet.
 
 See [NOTICE](NOTICE) and [third-party notices](../THIRD_PARTY_NOTICES.md#minimax-h3)

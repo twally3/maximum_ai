@@ -1,6 +1,6 @@
 # maximum_ai
 
-Run AI models locally on macOS with Rust. The workspace uses the Rust standard library, local crates and Apple system frameworks. It has no third-party Cargo dependencies.
+Run AI models locally with Rust on macOS. [MiniMax H3 also runs on Linux and WSL2 with CUDA](minimax_h3/README.md#cuda-on-linux-and-wsl2). The workspace uses the Rust standard library, local crates and platform SDKs. It has no third-party Cargo dependencies.
 
 | Package | What you can do |
 | --- | --- |
@@ -21,8 +21,15 @@ Run AI models locally on macOS with Rust. The workspace uses the Rust standard l
 
 ## Build and run
 
-ACE Music, MiniMax H3 and Qwen Image inference require Apple silicon and macOS 15 or later. The other models run on Intel or Apple silicon with macOS 12 or later. YuE2 and SheetSage2 target macOS 11 or later. Install Rust with support for the 2024 edition and Apple's Command Line Tools.
-Run all commands from the workspace root.
+Install Rust with support for the 2024 edition. Run all commands from the workspace root.
+
+On Linux and WSL2, build MiniMax H3 with the [CUDA prerequisites](minimax_h3/README.md#cuda-on-linux-and-wsl2). The other models require macOS.
+
+```sh
+cargo build --release --offline --locked -p minimax_h3 --no-default-features --features cuda
+```
+
+On macOS, install Apple's Command Line Tools. ACE Music, MiniMax H3 and Qwen Image inference require Apple silicon and macOS 15 or later. The other models run on Intel or Apple silicon with macOS 12 or later. YuE2 and SheetSage2 target macOS 11 or later.
 
 ```sh
 cargo build --workspace --release --locked
@@ -94,7 +101,7 @@ Add `--variations 4 --batch-size 2` to [generate four variations](qwen_image/REA
 
 ### Generate a video
 
-[MiniMax H3](minimax_h3/README.md) needs tens of GiB for a single workflow. Full-resolution renders can take hours. For a short check without a render, use the [component tests](minimax_h3/README.md#short-checks). To make a preview after caching the base model and its small-canvas Turbo 8 adapter, run
+[MiniMax H3](minimax_h3/README.md) needs tens of GiB for a single workflow. Full-resolution renders can take hours. For Linux or WSL2, see the [CUDA examples](minimax_h3/README.md#cuda-on-linux-and-wsl2). On macOS, try the [component tests](minimax_h3/README.md#short-checks) or make a preview after caching the base model and its small-canvas Turbo 8 adapter.
 
 ```sh
 cargo run --release --locked -p minimax_h3 -- t2va --adapter turbo-8 --local-files-only \
@@ -134,7 +141,7 @@ cargo run --release -p nemotron_diarization --no-default-features --features met
 
 ## Build features
 
-The model projects enable `metal` by default. They use Metal on supported devices and Accelerate for CPU operations. ACE Music, MiniMax H3 and Qwen Image require Metal for inference. For the other models, to use the CPU for one run, pass `--backend cpu` after `--`. To exclude Metal at build time, use `--no-default-features`. Both builds require macOS.
+On macOS, the model projects enable `metal` by default. They use Metal on supported devices and Accelerate for CPU operations. ACE Music, MiniMax H3 and Qwen Image require Metal for inference. For the other models, to use the CPU for one run, pass `--backend cpu` after `--`. To exclude Metal at build time, use `--no-default-features`. On Linux, use `--no-default-features --features cuda` for H3.
 
 [Nemotron 3 Diarization](nemotron_diarization/README.md#cargo-features)
 enables `parakeet` and `metal` by default. Add `--features nemotron` to
@@ -145,7 +152,7 @@ ACE Music and YuE2 also enable `covers` by default for direct transcription with
 
 ## Tests
 
-Run the standard tests without model weights or network access.
+On Linux, follow the [H3 CUDA checks](minimax_h3/README.md#cuda-checks). On macOS, run the standard workspace tests without model weights or network access.
 
 ```sh
 cargo test --offline --locked --workspace --all-targets

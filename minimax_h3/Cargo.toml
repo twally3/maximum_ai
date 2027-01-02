@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "MiniMax H3 video and stereo audio generation on Apple silicon"
+description = "MiniMax H3 video and stereo audio generation with Metal on macOS or CUDA on Linux"
 
 [features]
 default = ["metal"]

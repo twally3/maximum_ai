@@ -1,6 +1,8 @@
 # native
 
-Shared macOS operations for the [maximum_ai workspace](../README.md). This library has no standalone CLI. Run commands from the workspace root.
+Shared operations for the [maximum_ai workspace](../README.md). This library has no standalone CLI. Run commands from the workspace root.
+
+Linux builds expose `checkpoint`, `gguf`, `json`, `log_mel`, `polyphase`, `riff` and `wav`. The remaining modules use macOS frameworks. The [H3 CUDA backend](../minimax_h3/README.md#cuda-on-linux-and-wsl2) lives in the model crate.
 
 | Module | Responsibility |
 | --- | --- |
@@ -9,7 +11,9 @@ Shared macOS operations for the [maximum_ai workspace](../README.md). This libra
 | [checkpoint](src/checkpoint.rs) | Memory-mapped safetensors, shard lists, tensor shapes and FP32, FP16 and BF16 data |
 | [gguf](src/gguf.rs) | GGUF metadata, embedded bytes, incremental tensor loading and optional packed Q8_0 retention |
 | [log_mel](src/log_mel.rs) | Windowing, pre-emphasis, FFT and sparse mel filters for Parakeet and Nemotron 3 Diarization |
-| [wav](src/wav.rs) | Strict 16 kHz mono PCM16 and float32 WAV input for speech recognizers |
+| [riff](src/riff.rs) | Seek over RIFF chunks within their declared container bounds |
+| [wav](src/wav.rs) | Read PCM16 and float32, including extensible WAV. Speech recognition still requires 16 kHz mono. |
+| [polyphase](src/audio/polyphase.rs) | Resample interleaved stereo and calculate the source frames needed for a given output duration |
 | [audio](src/audio.rs) | Core Audio decoding, mono and interleaved stereo resampling, and FLAC and AAC/M4A output |
 | [icu](src/icu.rs) | NFC normalization and regular expression matching for YuE2, Qwen3-TTS, Qwen Image and MiniMax H3 |
 | [json](src/json.rs) | Parsing, validation and serialization of JSON data |
@@ -47,7 +51,7 @@ All model CLIs accept `--backend`. YuE2 and SheetSage2 also accept `--attention`
 
 [Qwen Image](../qwen_image/README.md) is Metal-only. It checks MPS support and creates a private command queue on Apple silicon before loading the pipeline. Its `--attention full|merge` controls target query merging independently of the shared attention settings. For full target queries, `--sdpa mpsgraph|metal` selects the implementation for the session. Its Diffusers components use `Weights::open_files` through `Snapshot::open_component`.
 
-[MiniMax H3](../minimax_h3/README.md) also requires Metal. Its private device queue, BF16 kernels, H3Q8 projection storage and media bridge live in the model crate. It uses shared JSON and ICU for tokenizer input and `tensor::gemm_cpu` for Accelerate projections. It checks its own Metal feature, device, MPS support and queue before requesting any checkpoints.
+On macOS, [MiniMax H3](../minimax_h3/README.md) also requires Metal. Its private device queue, BF16 kernels, H3Q8 projection storage and media bridge live in the model crate. It uses shared JSON and ICU for tokenizer input and `tensor::gemm_cpu` for Accelerate projections. It checks its own Metal feature, device, MPS support and queue before requesting any checkpoints.
 
 An explicit Metal request needs the `metal` feature and a compatible device. Tiled Metal attention conflicts with `--backend cpu`.
 
